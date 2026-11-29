@@ -1161,25 +1161,431 @@ function formatDateLabel(dateStr) {
   return `${dayName}, ${dd}/${mm}/${yyyy}`;
 }
 
+function _matchesCloudFilter(msg) {
+  const isCloud = state.currentConversation?.is_cloud || state.currentConversation?.title === 'Cloud của tôi';
+  if (!isCloud || !state.cloudFilterCat || state.cloudFilterCat === 'all') return true;
+  if (state.cloudFilterCat === 'image') return msg.message_type === 'image';
+  if (state.cloudFilterCat === 'file') return msg.message_type === 'file';
+  if (state.cloudFilterCat === 'code') return msg.message_type === 'code';
+  if (state.cloudFilterCat === 'voice') return msg.message_type === 'audio';
+  if (state.cloudFilterCat === 'link') {
+    return msg.content && (msg.content.includes('http://') || msg.content.includes('https://'));
+  }
+  return true;
+}
+
+function buildReactionsRowHtml(msg) {
+  if (!msg.reactions || msg.reactions.length === 0) return '';
+  const currentUsername = state.currentUser ? state.currentUser.username : '';
+  const pills = msg.reactions.map(r => {
+    const isMine = r.users && r.users.includes(currentUsername);
+    const usersTooltip = escapeHtml((r.users || []).join(', '));
+    return `
+      <span class="reaction-pill ${isMine ? 'reacted-by-me' : ''}" 
+            title="${usersTooltip}" 
+            onclick="event.stopPropagation(); toggleReaction(${msg.id}, '${r.emoji}')">
+        ${r.emoji} <span class="react-count">${r.count}</span>
+      </span>
+    `;
+  }).join('');
+  return `<div class="msg-reactions-row">${pills}</div>`;
+}
+
+function buildMessageRowElement(msg) {
+  if (msg.message_type === 'system') {
+    const sysDiv = document.createElement('div');
+    sysDiv.className = 'system-message-row';
+    sysDiv.style.cssText = 'display:flex; justify-content:center; margin:8px 0;';
+    sysDiv.innerHTML = `<span style="background:rgba(0,0,0,0.06); color:var(--zalo-text-muted); font-size:12px; padding:3px 12px; border-radius:12px;">${escapeHtml(msg.content)}</span>`;
+    return sysDiv;
+  }
+
+  const isMe = msg.is_me;
+  const isRecalled = msg.is_recalled;
+  const row = document.createElement('div');
+  row.className = `message-row ${isMe ? 'me' : 'other'} ${isRecalled ? 'recalled' : ''}`;
+  row.dataset.msgId = msg.id;
+  if (msg.created_at) row.dataset.dateKey = getMessageDateKey(msg.created_at);
+
+  let bodyHtml = '';
+  const attName = (msg.attachment_name || msg.attachment_url || '').toLowerCase();
+  const isImageMsg = (msg.message_type === 'image') ||
+    (attName && (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].some(ext => attName.endsWith(ext)))) ||
+    (msg.attachment_url && (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].some(ext => msg.attachment_url.toLowerCase().endsWith(ext))));
+  const isVideoMsg = (!isImageMsg && ((msg.message_type === 'video') ||
+    (attName && (['.mp4', '.mov', '.mkv', '.avi', '.flv', '.wmv', '.m4v'].some(ext => attName.endsWith(ext)) || (attName.endsWith('.webm') && !attName.includes('voice'))))));
+  const isAudioMsg = (!isImageMsg && !isVideoMsg && ((msg.message_type === 'audio') ||
+    (attName && (['.mp3', '.wav', '.ogg', '.m4a'].some(ext => attName.endsWith(ext)) || (attName.endsWith('.webm') && attName.includes('voice'))))));
+
+  if (isRecalled) {
+    bodyHtml = `
+      <div class="msg-recalled-text">
+        <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor;"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8 0-1.85.63-3.55 1.69-4.9L16.9 18.31C15.55 19.37 13.85 20 12 20zm6.31-3.1L7.1 5.69C8.45 4.63 10.15 4 12 4c4.42 0 8 3.58 8 8 0 1.85-.63 3.55-1.69 4.9z"/></svg>
+        <span>Tin nhắn đã được thu hồi</span>
+      </div>
+    `;
+  } else if (msg.message_type === 'code') {
+    bodyHtml = `
+      <div class="code-snippet-box">
+        <div class="code-header-bar">
+          <span class="code-language-tag">${escapeHtml(msg.code_language || 'CODE')}</span>
+          <button class="copy-code-btn" onclick="copyCode(this)">Sao chép mã</button>
+        </div>
+        <pre><code>${escapeHtml(msg.content)}</code></pre>
+      </div>
+    `;
+  } else if (isImageMsg) {
+    const imgUrl = msg.attachment_url || (msg.content && (msg.content.startsWith('/media/') || msg.content.startsWith('http') || msg.content.startsWith('blob:') || msg.content.startsWith('data:')) ? msg.content : '');
+    let captionText = (msg.content || '').trim();
+    const isSystemOrFileLink = !captionText ||
+      captionText === 'Hình ảnh' ||
+      captionText === '[Hình ảnh]' ||
+      captionText === msg.attachment_name ||
+      captionText === msg.attachment_url ||
+      captionText.startsWith('Đã gửi ') ||
+      captionText.startsWith('/media/') ||
+      captionText.startsWith('media/') ||
+      captionText.startsWith('attachments/') ||
+      captionText.startsWith('/attachments/') ||
+      captionText.startsWith('http://') ||
+      captionText.startsWith('https://') ||
+      captionText.startsWith('blob:') ||
+      captionText.startsWith('data:') ||
+      captionText.includes('/attachments/') ||
+      ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].some(ext => captionText.toLowerCase().endsWith(ext)) ||
+      (msg.attachment_name && captionText.toLowerCase().includes(msg.attachment_name.toLowerCase()));
+
+    bodyHtml = `
+      <div class="msg-image-card" onclick="openLightbox('${imgUrl}')">
+        <img src="${imgUrl}" alt="Hình ảnh" onload="onTimelineMediaLoaded()" onerror="this.onerror=null; this.src='/static/images/image-placeholder.png';">
+      </div>
+      ${!isSystemOrFileLink ? `<div class="msg-image-caption" style="margin-top:4px; font-size:13.5px; line-height:1.4;">${escapeHtml(captionText)}</div>` : ''}
+    `;
+  } else if (isVideoMsg) {
+    const vidUrl = msg.attachment_url || '';
+    let captionText = (msg.content || '').trim();
+    const isSystemOrFileLink = !captionText ||
+      captionText === 'Video' ||
+      captionText === '[Video]' ||
+      captionText === msg.attachment_name ||
+      captionText.startsWith('Đã gửi ') ||
+      captionText.startsWith('/media/') ||
+      captionText.startsWith('media/') ||
+      captionText.startsWith('attachments/') ||
+      captionText.startsWith('/attachments/') ||
+      captionText.startsWith('http') ||
+      captionText.includes('/attachments/') ||
+      ['.mp4', '.mov', '.mkv', '.avi', '.flv', '.wmv', '.m4v', '.webm'].some(ext => captionText.toLowerCase().endsWith(ext)) ||
+      (msg.attachment_name && captionText.toLowerCase().includes(msg.attachment_name.toLowerCase()));
+
+    bodyHtml = `
+      <div class="msg-video-card" style="max-width:380px; border-radius:10px; overflow:hidden; background:#000; box-shadow:0 3px 12px rgba(0,0,0,0.18);">
+        <video controls preload="metadata" playsinline style="width:100%; max-height:280px; display:block; border-radius:10px; outline:none; background:#000;" src="${vidUrl}">
+          Trình duyệt không hỗ trợ phát video.
+        </video>
+      </div>
+      ${!isSystemOrFileLink ? `<div style="margin-top:6px; font-size:13.5px; line-height:1.4;">${escapeHtml(captionText)}</div>` : ''}
+    `;
+  } else if (isAudioMsg) {
+    const audioUrl = msg.attachment_url || '';
+    const durLabel = escapeHtml(msg.formatted_duration || 'Thoại');
+    bodyHtml = `
+      <div class="msg-audio-card">
+        <button class="audio-play-btn" onclick="togglePlayAudio(this, '${audioUrl}')">▶</button>
+        <div class="audio-waveform-canvas">
+          <div class="wave-bar"></div>
+          <div class="wave-bar" style="height:14px;"></div>
+          <div class="wave-bar" style="height:10px;"></div>
+          <div class="wave-bar" style="height:18px;"></div>
+          <div class="wave-bar" style="height:12px;"></div>
+          <div class="wave-bar" style="height:16px;"></div>
+          <div class="wave-bar" style="height:8px;"></div>
+        </div>
+        <span class="audio-duration-label">${durLabel}</span>
+      </div>
+    `;
+  } else if (msg.message_type === 'file') {
+    const fileUrl = msg.attachment_url || '#';
+    bodyHtml = `
+      <a class="msg-file-card" href="${fileUrl}" download="${escapeHtml(msg.attachment_name || 'file')}">
+        <div class="file-icon-box">📄</div>
+        <div class="file-details">
+          <div class="file-name-text">${escapeHtml(msg.attachment_name || 'Tệp đính kèm')}</div>
+          <div class="file-size-text">${escapeHtml(msg.attachment_size || 'Tải về')}</div>
+        </div>
+      </a>
+    `;
+  } else if (msg.message_type === 'call') {
+    const isCallVideo = msg.code_language === 'video';
+    const status = msg.call_status || 'completed';
+    let callTitle = '';
+    let callSubtitle = '';
+
+    if (status === 'completed') {
+      callTitle = isMe 
+        ? (isCallVideo ? "Cuộc gọi video đi" : "Cuộc gọi thoại đi")
+        : (isCallVideo ? "Cuộc gọi video đến" : "Cuộc gọi thoại đến");
+      callSubtitle = msg.formatted_duration ? `Thời gian: ${msg.formatted_duration}` : (msg.content || 'Đã kết nối');
+    } else if (status === 'missed') {
+      callTitle = isMe ? "Cuộc gọi không nhấc máy" : "Cuộc gọi nhỡ";
+      callSubtitle = isMe ? "Đối phương không trả lời" : `Bạn đã bỏ lỡ cuộc gọi ${isCallVideo ? 'video' : 'thoại'}`;
+    } else if (status === 'rejected') {
+      callTitle = isMe ? "Cuộc gọi bị từ chối" : "Đã từ chối cuộc gọi";
+      callSubtitle = "Máy bận";
+    } else {
+      callTitle = isCallVideo ? "Cuộc gọi video" : "Cuộc gọi thoại";
+      callSubtitle = msg.content || "Đã kết thúc";
+    }
+
+    const iconSvg = isCallVideo
+      ? `<svg viewBox="0 0 24 24"><path d="M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z"/></svg>`
+      : `<svg viewBox="0 0 24 24"><path d="M20.01 15.38c-1.23 0-2.42-.2-3.53-.56-.35-.12-.74-.03-1.01.24l-1.57 1.97c-2.83-1.35-5.48-3.9-6.89-6.83l1.95-1.66c.27-.28.35-.67.24-1.02-.37-1.11-.56-2.3-.56-3.53 0-.54-.45-.99-.99-.99H4.19C3.65 3 3 3.24 3 3.99 3 13.28 10.73 21 20.01 21c.71 0 .99-.63.99-1.18v-3.45c0-.54-.45-.99-.99-.99z"/></svg>`;
+
+    bodyHtml = `
+      <div class="msg-call-card ${status === 'missed' ? 'is-missed' : ''}">
+        <div class="call-card-icon-box ${status === 'missed' ? 'missed' : (isMe ? 'outgoing' : 'incoming')}">
+          ${iconSvg}
+        </div>
+        <div class="call-card-info">
+          <div class="call-card-title">${escapeHtml(callTitle)}</div>
+          <div class="call-card-subtitle">${escapeHtml(callSubtitle)}</div>
+        </div>
+        <button class="call-card-retry-btn" onclick="startWebRTCCall('${isCallVideo ? 'video' : 'voice'}')" title="Gọi lại">
+          Gọi lại
+        </button>
+      </div>
+    `;
+  } else if (msg.message_type === 'location') {
+    let lat = msg.latitude;
+    let lng = msg.longitude;
+    let locAddress = msg.location_address || msg.content || 'Vị trí đã chia sẻ';
+    if ((!lat || !lng) && msg.code_language && msg.code_language.includes(',')) {
+      const parts = msg.code_language.split(',');
+      lat = parseFloat(parts[0]);
+      lng = parseFloat(parts[1]);
+    }
+    if (!lat) lat = 15.9753;
+    if (!lng) lng = 108.2524;
+    const osmBbox = `${(parseFloat(lng) - 0.008).toFixed(4)}%2C${(parseFloat(lat) - 0.006).toFixed(4)}%2C${(parseFloat(lng) + 0.008).toFixed(4)}%2C${(parseFloat(lat) + 0.006).toFixed(4)}`;
+    const osmIframeUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${osmBbox}&layer=mapnik&marker=${lat}%2C${lng}`;
+    const gmapsUrl = `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
+    const gmapsDirUrl = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`;
+    const coordsStr = `${parseFloat(lat).toFixed(6)}, ${parseFloat(lng).toFixed(6)}`;
+
+    bodyHtml = `
+      <div class="msg-location-card">
+        <div style="padding:10px 12px; background:#f4f7fb; border-bottom:1px solid #e1e7ee; display:flex; align-items:flex-start; gap:8px;">
+          <div style="font-size:20px; line-height:1; flex-shrink:0;">📍</div>
+          <div style="flex:1; min-width:0;">
+            <div style="font-weight:700; font-size:13.5px; color:#0b3c6d; line-height:1.3; word-break:break-word;">
+              ${escapeHtml(locAddress)}
+            </div>
+            <div style="font-size:11px; color:#6b7280; margin-top:2px; font-family:monospace;">
+              Tọa độ: ${coordsStr}
+            </div>
+          </div>
+        </div>
+        <div style="height:150px; position:relative; background:#e5e3df;">
+          <iframe style="width:100%; height:100%; border:none; pointer-events:auto;" src="${osmIframeUrl}"></iframe>
+        </div>
+        <div style="padding:8px 10px; background:#ffffff; display:flex; gap:6px; justify-content:space-between; border-top:1px solid #edf2f7;">
+          <a href="${gmapsUrl}" target="_blank" rel="noopener noreferrer" style="flex:1; text-align:center; padding:5px 6px; background:#0068ff; color:#fff; text-decoration:none; border-radius:6px; font-size:11.5px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; gap:4px;">
+            <span>🗺️ Google Maps</span>
+          </a>
+          <a href="${gmapsDirUrl}" target="_blank" rel="noopener noreferrer" style="flex:1; text-align:center; padding:5px 6px; background:#0ea5e9; color:#fff; text-decoration:none; border-radius:6px; font-size:11.5px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; gap:4px;">
+            <span>🚗 Chỉ đường</span>
+          </a>
+          <button type="button" onclick="navigator.clipboard.writeText('${coordsStr}'); showToast('Đã sao chép tọa độ: ${coordsStr}');" style="padding:5px 8px; background:#f1f5f9; border:1px solid #cbd5e1; border-radius:6px; cursor:pointer; font-size:11.5px; font-weight:600; color:#334155;" title="Sao chép tọa độ">
+            📋
+          </button>
+        </div>
+      </div>
+    `;
+  } else {
+    let textContent = msg.content || '';
+    if (textContent.startsWith('[ENC:AES-256-GCM]')) {
+      textContent = textContent.replace('[ENC:AES-256-GCM]', '');
+    }
+    bodyHtml = `<div>${escapeHtml(textContent)}</div>`;
+  }
+
+  let quoteHtml = '';
+  if (msg.reply_to_details && !isRecalled) {
+    const qSender = escapeHtml(msg.reply_to_details.sender_name || 'Người dùng');
+    let qSnippet = msg.reply_to_details.content || '';
+    if (msg.reply_to_details.message_type === 'image') qSnippet = '[Hình ảnh]';
+    else if (msg.reply_to_details.message_type === 'file') qSnippet = '[Tệp tin]';
+    else if (msg.reply_to_details.message_type === 'audio') qSnippet = '[Tin nhắn thoại]';
+    else if (msg.reply_to_details.message_type === 'code') qSnippet = '[Đoạn mã code]';
+    else if (msg.reply_to_details.message_type === 'location') qSnippet = `[Vị trí] ${msg.reply_to_details.location_address || msg.reply_to_details.content || ''}`;
+
+    quoteHtml = `
+      <div class="msg-quote-card" onclick="scrollToMessage(${msg.reply_to_details.id})" title="Nhấp để cuộn tới tin nhắn được trích dẫn">
+        <div class="quote-body">
+          <div class="quote-sender">${qSender}</div>
+          <div class="quote-snippet">${escapeHtml(qSnippet)}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  const reactionsHtml = buildReactionsRowHtml(msg);
+
+  const actionsToolbarHtml = `
+    <div class="msg-actions-toolbar">
+      <div class="quick-reactions">
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '❤️')" title="Yêu thích">❤️</button>
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '👍')" title="Thích">👍</button>
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😂')" title="Haha">😂</button>
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😮')" title="Wow">😮</button>
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😢')" title="Buồn">😢</button>
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😡')" title="Phẫn nộ">😡</button>
+      </div>
+      <div class="action-divider"></div>
+      <button type="button" class="msg-action-icon-btn" onclick="startReplyMessage(${msg.id})" title="Trả lời">
+        <svg viewBox="0 0 24 24"><path d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z"/></svg>
+      </button>
+      <button type="button" class="msg-action-icon-btn" onclick="pinConversationMessage(${msg.id})" title="Ghim tin nhắn">
+        <svg viewBox="0 0 24 24"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>
+      </button>
+      <div class="msg-more-dropdown-container">
+        <button type="button" class="msg-action-icon-btn btn-more" onclick="toggleMsgMoreMenu(event, ${msg.id})" title="Thao tác khác">
+          <svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
+        </button>
+        <div class="msg-more-menu" id="msgMoreMenu_${msg.id}">
+          <div class="msg-more-item" onclick="openForwardModal(${msg.id})"><span>↗️ Chuyển tiếp</span></div>
+          ${isMe && !isRecalled ? `<div class="msg-more-item text-danger" onclick="recallMessage(${msg.id})"><span>🚫 Thu hồi</span></div>` : ''}
+          <div class="msg-more-item" onclick="deleteMessageForMe(${msg.id})"><span>🗑️ Xóa ở phía tôi</span></div>
+          <div class="msg-more-item" onclick="copyMessageContent(${msg.id})"><span>📋 Sao chép tin nhắn</span></div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  let statusHtml = '';
+  if (isMe && !isRecalled) {
+    const members = state.currentConversation?.members || [];
+    const otherMembers = members.filter(m => m.id !== (state.currentUser ? state.currentUser.id : null));
+
+    if (state.currentConversation?.is_group) {
+      const readers = otherMembers.filter(m => (m.last_read_message_id || 0) >= msg.id);
+      if (readers.length > 0) {
+        const names = readers.map(r => r.display_name).join(', ');
+        const avatarImgs = readers.slice(0, 3).map(r => `<img src="${r.avatar_url}" title="${escapeHtml(r.display_name)} đã xem" />`).join('');
+        const moreCount = readers.length > 3 ? `<span style="font-size:10px; margin-left:2px; font-weight:700;">+${readers.length - 3}</span>` : '';
+        statusHtml = `
+          <div class="msg-status-indicator seen" title="${escapeHtml(names)} đã xem">
+            <span class="msg-status-text">Đã xem</span>
+            <div class="seen-avatars-cluster">${avatarImgs}${moreCount}</div>
+          </div>
+        `;
+      } else {
+        statusHtml = `
+          <div class="msg-status-indicator delivered" title="Đã nhận">
+            <span class="msg-status-text">Đã nhận</span>
+            <span>✓✓</span>
+          </div>
+        `;
+      }
+    } else {
+      const other = otherMembers[0];
+      if (other && (other.last_read_message_id || 0) >= msg.id) {
+        statusHtml = `
+          <div class="msg-status-indicator seen" title="${escapeHtml(other.display_name)} đã xem">
+            <span class="msg-status-text">Đã xem</span>
+            <img class="seen-mini-avatar" src="${other.avatar_url}" alt="${escapeHtml(other.display_name)}">
+          </div>
+        `;
+      } else {
+        statusHtml = `
+          <div class="msg-status-indicator delivered" title="Đã nhận">
+            <span class="msg-status-text">Đã nhận</span>
+            <span>✓✓</span>
+          </div>
+        `;
+      }
+    }
+  }
+
+  const sName = msg.sender_name || msg.sender || 'Hệ thống';
+  const sFallback = makeInitialsAvatar(sName);
+  const sAvatar = msg.sender_avatar || sFallback;
+
+  row.innerHTML = `
+    ${actionsToolbarHtml}
+    <img class="msg-avatar" src="${sAvatar}" onerror="this.onerror=null; this.src='${sFallback}';" alt="">
+    <div class="msg-content-wrapper">
+      <span class="msg-sender-name">${escapeHtml(sName)}</span>
+      <div class="msg-bubble">
+        ${quoteHtml}
+        ${bodyHtml}
+        <div class="msg-meta-row">
+          <span>${formatMessageTime(msg)}</span>
+          ${msg.is_encrypted ? '<span title="Được bảo vệ bằng mã hóa đầu cuối E2EE (AES-256-GCM)" style="font-size:10.5px; margin-left:4px; opacity:0.85; cursor:help;">🛡️</span>' : ''}
+          ${statusHtml}
+        </div>
+      </div>
+      ${reactionsHtml}
+    </div>
+  `;
+  return row;
+}
+
+function appendMessageToTimeline(msg) {
+  const timeline = document.getElementById('chatTimeline');
+  if (!timeline || !msg) return;
+  if (!_matchesCloudFilter(msg)) return;
+
+  const emptyState = timeline.querySelector('.empty-chat-state');
+  if (emptyState) timeline.innerHTML = '';
+
+  const msgDateKey = getMessageDateKey(msg.created_at);
+  const lastRowWithDate = timeline.querySelector('.message-row:last-of-type');
+  const prevDateKey = lastRowWithDate ? lastRowWithDate.dataset.dateKey : '';
+  if (msgDateKey && msgDateKey !== prevDateKey) {
+    const dateDivider = document.createElement('div');
+    dateDivider.className = 'date-divider';
+    dateDivider.dataset.dateKey = msgDateKey;
+    dateDivider.innerHTML = `<span class="date-pill">${formatDateLabel(msg.created_at)}</span>`;
+    timeline.appendChild(dateDivider);
+  }
+
+  timeline.appendChild(buildMessageRowElement(msg));
+}
+
+function updateMessageRowReactions(msg) {
+  if (!msg) return;
+  const row = document.querySelector(`.message-row[data-msg-id="${msg.id}"]`) ||
+              (msg.temp_id ? document.querySelector(`.message-row[data-msg-id="${msg.temp_id}"]`) : null);
+  if (!row) return;
+  const wrapper = row.querySelector('.msg-content-wrapper');
+  if (!wrapper) return;
+  const existing = wrapper.querySelector('.msg-reactions-row');
+  const html = buildReactionsRowHtml(msg);
+  if (existing) {
+    if (html) existing.outerHTML = html;
+    else existing.remove();
+  } else if (html) {
+    wrapper.insertAdjacentHTML('beforeend', html);
+  }
+}
+
+function updateMessageRowRecalled(msg) {
+  if (!msg) return;
+  const row = document.querySelector(`.message-row[data-msg-id="${msg.id}"]`);
+  if (!row) return;
+  const newRow = buildMessageRowElement(msg);
+  row.replaceWith(newRow);
+}
+
 function renderTimeline() {
   const timeline = document.getElementById('chatTimeline');
   if (!timeline) return;
 
   let messagesToRender = state.messages;
-
-  // If in My Cloud Drive, apply category filter chip
   const isCloud = state.currentConversation?.is_cloud || state.currentConversation?.title === 'Cloud của tôi';
   if (isCloud && state.cloudFilterCat && state.cloudFilterCat !== 'all') {
-    messagesToRender = state.messages.filter(msg => {
-      if (state.cloudFilterCat === 'image') return msg.message_type === 'image';
-      if (state.cloudFilterCat === 'file') return msg.message_type === 'file';
-      if (state.cloudFilterCat === 'code') return msg.message_type === 'code';
-      if (state.cloudFilterCat === 'voice') return msg.message_type === 'audio';
-      if (state.cloudFilterCat === 'link') {
-        return msg.content && (msg.content.includes('http://') || msg.content.includes('https://'));
-      }
-      return true;
-    });
+    messagesToRender = state.messages.filter(_matchesCloudFilter);
   }
 
   if (messagesToRender.length === 0) {
@@ -1195,7 +1601,9 @@ function renderTimeline() {
     return;
   }
 
-  timeline.innerHTML = '';
+  // Tắt animation hàng loạt khi render lại toàn bộ lịch sử để tránh nhấp nháy/giật lag
+  timeline.classList.add('no-row-anim');
+  const fragment = document.createDocumentFragment();
   let lastDateKey = null;
 
   messagesToRender.forEach(msg => {
@@ -1204,368 +1612,16 @@ function renderTimeline() {
       lastDateKey = msgDateKey;
       const dateDivider = document.createElement('div');
       dateDivider.className = 'date-divider';
+      dateDivider.dataset.dateKey = msgDateKey;
       dateDivider.innerHTML = `<span class="date-pill">${formatDateLabel(msg.created_at)}</span>`;
-      timeline.appendChild(dateDivider);
+      fragment.appendChild(dateDivider);
     }
-
-    // System Message (Notification of group events)
-    if (msg.message_type === 'system') {
-      const sysDiv = document.createElement('div');
-      sysDiv.className = 'system-message-row';
-      sysDiv.style.cssText = 'display:flex; justify-content:center; margin:8px 0;';
-      sysDiv.innerHTML = `<span style="background:rgba(0,0,0,0.06); color:var(--zalo-text-muted); font-size:12px; padding:3px 12px; border-radius:12px;">${escapeHtml(msg.content)}</span>`;
-      timeline.appendChild(sysDiv);
-      return;
-    }
-
-    const isMe = msg.is_me;
-    const isRecalled = msg.is_recalled;
-    const row = document.createElement('div');
-    row.className = `message-row ${isMe ? 'me' : 'other'} ${isRecalled ? 'recalled' : ''}`;
-    row.dataset.msgId = msg.id;
-
-    let bodyHtml = '';
-    const attName = (msg.attachment_name || msg.attachment_url || '').toLowerCase();
-    const isImageMsg = (msg.message_type === 'image') ||
-      (attName && (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].some(ext => attName.endsWith(ext)))) ||
-      (msg.attachment_url && (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].some(ext => msg.attachment_url.toLowerCase().endsWith(ext))));
-    const isVideoMsg = (!isImageMsg && ((msg.message_type === 'video') ||
-      (attName && (['.mp4', '.mov', '.mkv', '.avi', '.flv', '.wmv', '.m4v'].some(ext => attName.endsWith(ext)) || (attName.endsWith('.webm') && !attName.includes('voice'))))));
-    const isAudioMsg = (!isImageMsg && !isVideoMsg && ((msg.message_type === 'audio') ||
-      (attName && (['.mp3', '.wav', '.ogg', '.m4a'].some(ext => attName.endsWith(ext)) || (attName.endsWith('.webm') && attName.includes('voice'))))));
-
-    if (isRecalled) {
-      bodyHtml = `
-        <div class="msg-recalled-text">
-          <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor;"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8 0-1.85.63-3.55 1.69-4.9L16.9 18.31C15.55 19.37 13.85 20 12 20zm6.31-3.1L7.1 5.69C8.45 4.63 10.15 4 12 4c4.42 0 8 3.58 8 8 0 1.85-.63 3.55-1.69 4.9z"/></svg>
-          <span>Tin nhắn đã được thu hồi</span>
-        </div>
-      `;
-    } else if (msg.message_type === 'code') {
-      bodyHtml = `
-        <div class="code-snippet-box">
-          <div class="code-header-bar">
-            <span class="code-language-tag">${escapeHtml(msg.code_language || 'CODE')}</span>
-            <button class="copy-code-btn" onclick="copyCode(this)">Sao chép mã</button>
-          </div>
-          <pre><code>${escapeHtml(msg.content)}</code></pre>
-        </div>
-      `;
-    } else if (isImageMsg) {
-      const imgUrl = msg.attachment_url || (msg.content && (msg.content.startsWith('/media/') || msg.content.startsWith('http') || msg.content.startsWith('blob:') || msg.content.startsWith('data:')) ? msg.content : '');
-      let captionText = (msg.content || '').trim();
-      const isSystemOrFileLink = !captionText ||
-        captionText === 'Hình ảnh' ||
-        captionText === '[Hình ảnh]' ||
-        captionText === msg.attachment_name ||
-        captionText === msg.attachment_url ||
-        captionText.startsWith('Đã gửi ') ||
-        captionText.startsWith('/media/') ||
-        captionText.startsWith('media/') ||
-        captionText.startsWith('attachments/') ||
-        captionText.startsWith('/attachments/') ||
-        captionText.startsWith('http://') ||
-        captionText.startsWith('https://') ||
-        captionText.startsWith('blob:') ||
-        captionText.startsWith('data:') ||
-        captionText.includes('/attachments/') ||
-        ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].some(ext => captionText.toLowerCase().endsWith(ext)) ||
-        (msg.attachment_name && captionText.toLowerCase().includes(msg.attachment_name.toLowerCase()));
-
-      bodyHtml = `
-        <div class="msg-image-card" onclick="openLightbox('${imgUrl}')">
-          <img src="${imgUrl}" alt="Hình ảnh" onload="scrollChatToBottom()" onerror="this.onerror=null; this.src='/static/images/image-placeholder.png';">
-        </div>
-        ${!isSystemOrFileLink ? `<div class="msg-image-caption" style="margin-top:4px; font-size:13.5px; line-height:1.4;">${escapeHtml(captionText)}</div>` : ''}
-      `;
-    } else if (isVideoMsg) {
-      const vidUrl = msg.attachment_url || '';
-      let captionText = (msg.content || '').trim();
-      const isSystemOrFileLink = !captionText ||
-        captionText === 'Video' ||
-        captionText === '[Video]' ||
-        captionText === msg.attachment_name ||
-        captionText.startsWith('Đã gửi ') ||
-        captionText.startsWith('/media/') ||
-        captionText.startsWith('media/') ||
-        captionText.startsWith('attachments/') ||
-        captionText.startsWith('/attachments/') ||
-        captionText.startsWith('http') ||
-        captionText.includes('/attachments/') ||
-        ['.mp4', '.mov', '.mkv', '.avi', '.flv', '.wmv', '.m4v', '.webm'].some(ext => captionText.toLowerCase().endsWith(ext)) ||
-        (msg.attachment_name && captionText.toLowerCase().includes(msg.attachment_name.toLowerCase()));
-
-      bodyHtml = `
-        <div class="msg-video-card" style="max-width:380px; border-radius:10px; overflow:hidden; background:#000; box-shadow:0 3px 12px rgba(0,0,0,0.18);">
-          <video controls preload="metadata" playsinline style="width:100%; max-height:280px; display:block; border-radius:10px; outline:none; background:#000;" src="${vidUrl}">
-            Trình duyệt không hỗ trợ phát video.
-          </video>
-        </div>
-        ${!isSystemOrFileLink ? `<div style="margin-top:6px; font-size:13.5px; line-height:1.4;">${escapeHtml(captionText)}</div>` : ''}
-      `;
-    } else if (isAudioMsg) {
-      const audioUrl = msg.attachment_url || '';
-      bodyHtml = `
-        <div class="msg-audio-card">
-          <button class="audio-play-btn" onclick="togglePlayAudio(this, '${audioUrl}')">▶</button>
-          <div class="audio-waveform-canvas">
-            <div class="wave-bar"></div>
-            <div class="wave-bar" style="height:14px;"></div>
-            <div class="wave-bar" style="height:10px;"></div>
-            <div class="wave-bar" style="height:18px;"></div>
-            <div class="wave-bar" style="height:12px;"></div>
-            <div class="wave-bar" style="height:16px;"></div>
-            <div class="wave-bar" style="height:8px;"></div>
-          </div>
-          <span class="audio-duration-label">0:15</span>
-        </div>
-      `;
-    } else if (msg.message_type === 'file') {
-      const fileUrl = msg.attachment_url || '#';
-      bodyHtml = `
-        <a class="msg-file-card" href="${fileUrl}" target="_blank" download="${escapeHtml(msg.attachment_name || 'file')}">
-          <div class="file-icon-box">📄</div>
-          <div class="file-details">
-            <div class="file-name-text">${escapeHtml(msg.attachment_name || 'Tệp đính kèm')}</div>
-            <div class="file-size-text">${escapeHtml(msg.attachment_size || 'Tải về')}</div>
-          </div>
-        </a>
-      `;
-    } else if (msg.message_type === 'call') {
-      const isCallVideo = msg.code_language === 'video';
-      const status = msg.call_status || 'completed';
-      let callTitle = '';
-      let callSubtitle = '';
-
-      if (status === 'completed') {
-        callTitle = isMe 
-          ? (isCallVideo ? "Cuộc gọi video đi" : "Cuộc gọi thoại đi")
-          : (isCallVideo ? "Cuộc gọi video đến" : "Cuộc gọi thoại đến");
-        callSubtitle = msg.formatted_duration ? `Thời gian: ${msg.formatted_duration}` : (msg.content || 'Đã kết nối');
-      } else if (status === 'missed') {
-        callTitle = isMe ? "Cuộc gọi không nhấc máy" : "Cuộc gọi nhỡ";
-        callSubtitle = isMe ? "Đối phương không trả lời" : `Bạn đã bỏ lỡ cuộc gọi ${isCallVideo ? 'video' : 'thoại'}`;
-      } else if (status === 'rejected') {
-        callTitle = isMe ? "Cuộc gọi bị từ chối" : "Đã từ chối cuộc gọi";
-        callSubtitle = "Máy bận";
-      } else {
-        callTitle = isCallVideo ? "Cuộc gọi video" : "Cuộc gọi thoại";
-        callSubtitle = msg.content || "Đã kết thúc";
-      }
-
-      const iconSvg = isCallVideo
-        ? `<svg viewBox="0 0 24 24"><path d="M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z"/></svg>`
-        : `<svg viewBox="0 0 24 24"><path d="M20.01 15.38c-1.23 0-2.42-.2-3.53-.56-.35-.12-.74-.03-1.01.24l-1.57 1.97c-2.83-1.35-5.48-3.9-6.89-6.83l1.95-1.66c.27-.28.35-.67.24-1.02-.37-1.11-.56-2.3-.56-3.53 0-.54-.45-.99-.99-.99H4.19C3.65 3 3 3.24 3 3.99 3 13.28 10.73 21 20.01 21c.71 0 .99-.63.99-1.18v-3.45c0-.54-.45-.99-.99-.99z"/></svg>`;
-
-      bodyHtml = `
-        <div class="msg-call-card ${status === 'missed' ? 'is-missed' : ''}">
-          <div class="call-card-icon-box ${status === 'missed' ? 'missed' : (isMe ? 'outgoing' : 'incoming')}">
-            ${iconSvg}
-          </div>
-          <div class="call-card-info">
-            <div class="call-card-title">${escapeHtml(callTitle)}</div>
-            <div class="call-card-subtitle">${escapeHtml(callSubtitle)}</div>
-          </div>
-          <button class="call-card-retry-btn" onclick="startWebRTCCall('${isCallVideo ? 'video' : 'voice'}')" title="Gọi lại">
-            Gọi lại
-          </button>
-        </div>
-      `;
-    } else if (msg.message_type === 'location') {
-      let lat = msg.latitude;
-      let lng = msg.longitude;
-      let locAddress = msg.location_address || msg.content || 'Vị trí đã chia sẻ';
-      if ((!lat || !lng) && msg.code_language && msg.code_language.includes(',')) {
-        const parts = msg.code_language.split(',');
-        lat = parseFloat(parts[0]);
-        lng = parseFloat(parts[1]);
-      }
-      if (!lat) lat = 15.9753;
-      if (!lng) lng = 108.2524;
-      const osmBbox = `${(parseFloat(lng) - 0.008).toFixed(4)}%2C${(parseFloat(lat) - 0.006).toFixed(4)}%2C${(parseFloat(lng) + 0.008).toFixed(4)}%2C${(parseFloat(lat) + 0.006).toFixed(4)}`;
-      const osmIframeUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${osmBbox}&layer=mapnik&marker=${lat}%2C${lng}`;
-      const gmapsUrl = `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
-      const gmapsDirUrl = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`;
-      const coordsStr = `${parseFloat(lat).toFixed(6)}, ${parseFloat(lng).toFixed(6)}`;
-
-      bodyHtml = `
-        <div class="msg-location-card">
-          <div style="padding:10px 12px; background:#f4f7fb; border-bottom:1px solid #e1e7ee; display:flex; align-items:flex-start; gap:8px;">
-            <div style="font-size:20px; line-height:1; flex-shrink:0;">📍</div>
-            <div style="flex:1; min-width:0;">
-              <div style="font-weight:700; font-size:13.5px; color:#0b3c6d; line-height:1.3; word-break:break-word;">
-                ${escapeHtml(locAddress)}
-              </div>
-              <div style="font-size:11px; color:#6b7280; margin-top:2px; font-family:monospace;">
-                Tọa độ: ${coordsStr}
-              </div>
-            </div>
-          </div>
-          <div style="height:150px; position:relative; background:#e5e3df;">
-            <iframe style="width:100%; height:100%; border:none; pointer-events:auto;" src="${osmIframeUrl}"></iframe>
-          </div>
-          <div style="padding:8px 10px; background:#ffffff; display:flex; gap:6px; justify-content:space-between; border-top:1px solid #edf2f7;">
-            <a href="${gmapsUrl}" target="_blank" rel="noopener noreferrer" style="flex:1; text-align:center; padding:5px 6px; background:#0068ff; color:#fff; text-decoration:none; border-radius:6px; font-size:11.5px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; gap:4px;">
-              <span>🗺️ Google Maps</span>
-            </a>
-            <a href="${gmapsDirUrl}" target="_blank" rel="noopener noreferrer" style="flex:1; text-align:center; padding:5px 6px; background:#0ea5e9; color:#fff; text-decoration:none; border-radius:6px; font-size:11.5px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; gap:4px;">
-              <span>🚗 Chỉ đường</span>
-            </a>
-            <button type="button" onclick="navigator.clipboard.writeText('${coordsStr}'); showToast('Đã sao chép tọa độ: ${coordsStr}');" style="padding:5px 8px; background:#f1f5f9; border:1px solid #cbd5e1; border-radius:6px; cursor:pointer; font-size:11.5px; font-weight:600; color:#334155;" title="Sao chép tọa độ">
-              📋
-            </button>
-          </div>
-        </div>
-      `;
-    } else {
-      let textContent = msg.content || '';
-      if (textContent.startsWith('[ENC:AES-256-GCM]')) {
-        textContent = textContent.replace('[ENC:AES-256-GCM]', '');
-      }
-      bodyHtml = `<div>${escapeHtml(textContent)}</div>`;
-    }
-
-    // Quoted reply card if replying to a message
-    let quoteHtml = '';
-    if (msg.reply_to_details && !isRecalled) {
-      const qSender = escapeHtml(msg.reply_to_details.sender_name || 'Người dùng');
-      let qSnippet = msg.reply_to_details.content || '';
-      if (msg.reply_to_details.message_type === 'image') qSnippet = '[Hình ảnh]';
-      else if (msg.reply_to_details.message_type === 'file') qSnippet = '[Tệp tin]';
-      else if (msg.reply_to_details.message_type === 'audio') qSnippet = '[Tin nhắn thoại]';
-      else if (msg.reply_to_details.message_type === 'code') qSnippet = '[Đoạn mã code]';
-      else if (msg.reply_to_details.message_type === 'location') qSnippet = `[Vị trí] ${msg.reply_to_details.location_address || msg.reply_to_details.content || ''}`;
-
-      quoteHtml = `
-        <div class="msg-quote-card" onclick="scrollToMessage(${msg.reply_to_details.id})" title="Nhấp để cuộn tới tin nhắn được trích dẫn">
-          <div class="quote-body">
-            <div class="quote-sender">${qSender}</div>
-            <div class="quote-snippet">${escapeHtml(qSnippet)}</div>
-          </div>
-        </div>
-      `;
-    }
-
-    // Reaction pills underneath the bubble
-    let reactionsHtml = '';
-    if (msg.reactions && msg.reactions.length > 0) {
-      const currentUsername = state.currentUser ? state.currentUser.username : '';
-      const pills = msg.reactions.map(r => {
-        const isMine = r.users && r.users.includes(currentUsername);
-        const usersTooltip = escapeHtml(r.users.join(', '));
-        return `
-          <span class="reaction-pill ${isMine ? 'reacted-by-me' : ''}" 
-                title="${usersTooltip}" 
-                onclick="event.stopPropagation(); toggleReaction(${msg.id}, '${r.emoji}')">
-            ${r.emoji} <span class="react-count">${r.count}</span>
-          </span>
-        `;
-      }).join('');
-      reactionsHtml = `<div class="msg-reactions-row">${pills}</div>`;
-    }
-
-    // Floating actions toolbar on message hover
-    const actionsToolbarHtml = `
-      <div class="msg-actions-toolbar">
-        <div class="quick-reactions">
-          <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '❤️')" title="Yêu thích">❤️</button>
-          <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '👍')" title="Thích">👍</button>
-          <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😂')" title="Haha">😂</button>
-          <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😮')" title="Wow">😮</button>
-          <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😢')" title="Buồn">😢</button>
-          <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😡')" title="Phẫn nộ">😡</button>
-        </div>
-        <div class="action-divider"></div>
-        <button type="button" class="msg-action-icon-btn" onclick="startReplyMessage(${msg.id})" title="Trả lời">
-          <svg viewBox="0 0 24 24"><path d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z"/></svg>
-        </button>
-        <button type="button" class="msg-action-icon-btn" onclick="pinConversationMessage(${msg.id})" title="Ghim tin nhắn">
-          <svg viewBox="0 0 24 24"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>
-        </button>
-        <div class="msg-more-dropdown-container">
-          <button type="button" class="msg-action-icon-btn btn-more" onclick="toggleMsgMoreMenu(event, ${msg.id})" title="Thao tác khác">
-            <svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
-          </button>
-          <div class="msg-more-menu" id="msgMoreMenu_${msg.id}">
-            <div class="msg-more-item" onclick="openForwardModal(${msg.id})"><span>↗️ Chuyển tiếp</span></div>
-            ${isMe && !isRecalled ? `<div class="msg-more-item text-danger" onclick="recallMessage(${msg.id})"><span>🚫 Thu hồi</span></div>` : ''}
-            <div class="msg-more-item" onclick="deleteMessageForMe(${msg.id})"><span>🗑️ Xóa ở phía tôi</span></div>
-            <div class="msg-more-item" onclick="copyMessageContent(${msg.id})"><span>📋 Sao chép tin nhắn</span></div>
-          </div>
-        </div>
-      </div>
-    `;
-
-    // Compute delivery & read receipt status
-    let statusHtml = '';
-    if (isMe && !isRecalled) {
-      const members = state.currentConversation?.members || [];
-      const otherMembers = members.filter(m => m.id !== (state.currentUser ? state.currentUser.id : null));
-
-      if (state.currentConversation?.is_group) {
-        const readers = otherMembers.filter(m => (m.last_read_message_id || 0) >= msg.id);
-        if (readers.length > 0) {
-          const names = readers.map(r => r.display_name).join(', ');
-          const avatarImgs = readers.slice(0, 3).map(r => `<img src="${r.avatar_url}" title="${escapeHtml(r.display_name)} đã xem" />`).join('');
-          const moreCount = readers.length > 3 ? `<span style="font-size:10px; margin-left:2px; font-weight:700;">+${readers.length - 3}</span>` : '';
-          statusHtml = `
-            <div class="msg-status-indicator seen" title="${escapeHtml(names)} đã xem">
-              <span class="msg-status-text">Đã xem</span>
-              <div class="seen-avatars-cluster">${avatarImgs}${moreCount}</div>
-            </div>
-          `;
-        } else {
-          statusHtml = `
-            <div class="msg-status-indicator delivered" title="Đã nhận">
-              <span class="msg-status-text">Đã nhận</span>
-              <span>✓✓</span>
-            </div>
-          `;
-        }
-      } else {
-        const other = otherMembers[0];
-        if (other && (other.last_read_message_id || 0) >= msg.id) {
-          statusHtml = `
-            <div class="msg-status-indicator seen" title="${escapeHtml(other.display_name)} đã xem">
-              <span class="msg-status-text">Đã xem</span>
-              <img class="seen-mini-avatar" src="${other.avatar_url}" alt="${escapeHtml(other.display_name)}">
-            </div>
-          `;
-        } else {
-          statusHtml = `
-            <div class="msg-status-indicator delivered" title="Đã nhận">
-              <span class="msg-status-text">Đã nhận</span>
-              <span>✓✓</span>
-            </div>
-          `;
-        }
-      }
-    }
-
-    const sName = msg.sender_name || msg.sender || 'Hệ thống';
-    const sFallback = makeInitialsAvatar(sName);
-    const sAvatar = msg.sender_avatar || sFallback;
-
-    row.innerHTML = `
-      ${actionsToolbarHtml}
-      <img class="msg-avatar" src="${sAvatar}" onerror="this.onerror=null; this.src='${sFallback}';" alt="">
-      <div class="msg-content-wrapper">
-        <span class="msg-sender-name">${escapeHtml(sName)}</span>
-        <div class="msg-bubble">
-          ${quoteHtml}
-          ${bodyHtml}
-          <div class="msg-meta-row">
-            <span>${formatMessageTime(msg)}</span>
-            ${msg.is_encrypted ? '<span title="Được bảo vệ bằng mã hóa đầu cuối E2EE (AES-256-GCM)" style="font-size:10.5px; margin-left:4px; opacity:0.85; cursor:help;">🛡️</span>' : ''}
-            ${statusHtml}
-          </div>
-        </div>
-        ${reactionsHtml}
-      </div>
-    `;
-
-    timeline.appendChild(row);
+    fragment.appendChild(buildMessageRowElement(msg));
   });
+
+  timeline.innerHTML = '';
+  timeline.appendChild(fragment);
+  requestAnimationFrame(() => timeline.classList.remove('no-row-anim'));
 }
 
 // --------------------------------------------------------------------------
@@ -1758,7 +1814,7 @@ async function toggleReaction(msgId, emoji) {
         has_reacted: true
       });
     }
-    renderTimeline();
+    updateMessageRowReactions(targetMsg);
   }
 
   // Gửi duy nhất 1 kênh: Nếu WebSocket đang mở -> gửi qua Socket TCP.
@@ -1783,7 +1839,7 @@ async function toggleReaction(msgId, emoji) {
       const data = await res.json();
       if (res.ok && data.reactions && targetMsg) {
         targetMsg.reactions = data.reactions;
-        renderTimeline();
+        updateMessageRowReactions(targetMsg);
       }
     } catch (err) {
       console.error("Lỗi thả cảm xúc HTTP:", err);
@@ -1820,12 +1876,12 @@ async function recallMessage(msgId) {
       if (msg) {
         msg.is_recalled = true;
         msg.content = 'Tin nhắn đã được thu hồi';
+        updateMessageRowRecalled(msg);
       }
       if (state.currentConversation?.pinned_message?.id === msgId) {
         state.currentConversation.pinned_message.snippet = 'Tin nhắn đã được thu hồi';
         updatePinnedMessageBanner(state.currentConversation.pinned_message);
       }
-      renderTimeline();
       showToast(data.message || 'Đã thu hồi tin nhắn thành công!');
     } else {
       showToast(data.error || 'Không thể thu hồi tin nhắn này!');
@@ -1850,7 +1906,9 @@ async function deleteMessageForMe(msgId) {
     const data = await res.json();
     if (res.ok) {
       state.messages = state.messages.filter(m => m.id !== msgId);
-      renderTimeline();
+      const row = document.querySelector(`.message-row[data-msg-id="${msgId}"]`);
+      if (row) row.remove();
+      if (state.messages.length === 0) renderTimeline();
       showToast(data.message || 'Đã xóa tin nhắn ở phía bạn.');
     } else {
       showToast(data.error || 'Không thể xóa tin nhắn!');
@@ -1949,22 +2007,43 @@ function copyMessageContent(msgId) {
   }
 }
 
+let _loadConvTimer = null;
+function scheduleLoadConversations() {
+  if (_loadConvTimer) clearTimeout(_loadConvTimer);
+  _loadConvTimer = setTimeout(() => {
+    _loadConvTimer = null;
+    loadConversations();
+  }, 150);
+}
+
+let _mediaScrollRaf = null;
+function onTimelineMediaLoaded() {
+  const timeline = document.getElementById('chatTimeline');
+  if (!timeline) return;
+  const distFromBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight;
+  if (distFromBottom > 320) return;
+  if (_mediaScrollRaf) return;
+  _mediaScrollRaf = requestAnimationFrame(() => {
+    _mediaScrollRaf = null;
+    timeline.scrollTop = timeline.scrollHeight;
+  });
+}
+
 function scrollChatToBottom(smooth = false) {
   const timeline = document.getElementById('chatTimeline');
   if (!timeline) return;
 
-  const doScroll = () => {
+  if (smooth) {
+    timeline.scrollTo({ top: timeline.scrollHeight, behavior: 'smooth' });
+  } else {
     timeline.scrollTop = timeline.scrollHeight;
-    if (timeline.lastElementChild) {
-      timeline.lastElementChild.scrollIntoView({ block: 'end', behavior: smooth ? 'smooth' : 'auto' });
-    }
-  };
-
-  doScroll();
-  requestAnimationFrame(doScroll);
-  setTimeout(doScroll, 40);
-  setTimeout(doScroll, 120);
-  setTimeout(doScroll, 300);
+  }
+  requestAnimationFrame(() => {
+    timeline.scrollTop = timeline.scrollHeight;
+  });
+  setTimeout(() => {
+    timeline.scrollTop = timeline.scrollHeight;
+  }, 60);
 }
 
 function copyCode(btn) {
@@ -1991,9 +2070,13 @@ function togglePlayAudio(btn, url) {
   let audio = btn._audioInstance;
   const bars = btn.closest('.msg-audio-card')?.querySelectorAll('.wave-bar') || [];
 
-  if (!audio) {
+  if (!audio || btn._audioUrl !== url) {
+    if (audio) {
+      try { audio.pause(); } catch (e) {}
+    }
     audio = new Audio(url);
     btn._audioInstance = audio;
+    btn._audioUrl = url;
     audio.onended = () => {
       btn.innerHTML = '▶';
       bars.forEach(b => b.classList.remove('active'));
@@ -2001,7 +2084,12 @@ function togglePlayAudio(btn, url) {
   }
 
   if (audio.paused) {
-    audio.play();
+    audio.play().catch(err => {
+      console.warn("Lỗi phát âm thanh:", err);
+      showToast("Không thể phát tệp ghi âm này!");
+      btn.innerHTML = '▶';
+      bars.forEach(b => b.classList.remove('active'));
+    });
     btn.innerHTML = '⏸';
     bars.forEach(b => b.classList.add('active'));
   } else {
@@ -2134,7 +2222,7 @@ async function sendTextMessage() {
 
   state.messages.push(optimisticMsg);
   state.lastMessageId = tempMsgId;
-  renderTimeline();
+  appendMessageToTimeline(optimisticMsg);
   scrollChatToBottom();
   playNotificationSound();
 
@@ -2198,7 +2286,7 @@ async function uploadImageMessage(file, captionText = '') {
 
   state.messages.push(optimisticMsg);
   state.lastMessageId = tempMsgId;
-  renderTimeline();
+  appendMessageToTimeline(optimisticMsg);
   scrollChatToBottom();
   playNotificationSound();
 
@@ -2259,7 +2347,7 @@ async function uploadVideoMessage(file, captionText = '') {
 
   state.messages.push(optimisticMsg);
   state.lastMessageId = tempMsgId;
-  renderTimeline();
+  appendMessageToTimeline(optimisticMsg);
   scrollChatToBottom();
   playNotificationSound();
 
@@ -2362,14 +2450,16 @@ async function sendCodeSnippet() {
     });
     const newMsg = await res.json();
     if (res.ok) {
-      state.messages.push(newMsg);
-      state.lastMessageId = newMsg.id;
-      renderTimeline();
-      scrollChatToBottom();
+      if (newMsg && newMsg.id) {
+        state.messages.push(newMsg);
+        state.lastMessageId = newMsg.id;
+        appendMessageToTimeline(newMsg);
+        scrollChatToBottom();
+      }
       closeModal('codeSnippetModal');
       document.getElementById('codeSnippetText').value = '';
       playNotificationSound();
-      loadConversations();
+      scheduleLoadConversations();
       showToast("Đã gửi đoạn mã thành công!");
     }
   } catch (err) {
@@ -2505,15 +2595,15 @@ async function sendLocationMessage() {
     });
     const newMsg = await res.json();
     if (res.ok) {
-      if (newMsg.id) {
+      if (newMsg && newMsg.id) {
         state.messages.push(newMsg);
         state.lastMessageId = newMsg.id;
-        renderTimeline();
+        appendMessageToTimeline(newMsg);
         scrollChatToBottom();
       }
       closeModal('locationModal');
       playNotificationSound();
-      loadConversations();
+      scheduleLoadConversations();
       showToast("Đã chia sẻ vị trí thành công! 📍");
     } else {
       showToast(newMsg.error || "Gửi vị trí thất bại!");
@@ -2525,103 +2615,289 @@ async function sendLocationMessage() {
 }
 
 // ==============================================================================
-// 5. VOICE NOTE AUDIO RECORDING (MediaRecorder)
+// 5. VOICE NOTE AUDIO RECORDING (MediaRecorder + WebAudio WAV Fallback for Desktop)
 // ==============================================================================
+
+function _encodeWavBlob(floatBuffers, sampleRate) {
+  let totalLength = 0;
+  for (let i = 0; i < floatBuffers.length; i++) totalLength += floatBuffers[i].length;
+
+  // Giảm mẫu về 16kHz cho giọng nói rõ ràng mà kích thước nhỏ ~3 lần để gửi TCP tức thì
+  const targetRate = sampleRate > 20000 ? 16000 : sampleRate;
+  let samples;
+  if (targetRate !== sampleRate && totalLength > 0) {
+    const ratio = sampleRate / targetRate;
+    const newLen = Math.max(1, Math.floor(totalLength / ratio));
+    samples = new Float32Array(newLen);
+    // Nối thẳng thành 1 mảng phẳng trước khi nội suy
+    const flat = new Float32Array(totalLength);
+    let pos = 0;
+    for (let i = 0; i < floatBuffers.length; i++) {
+      flat.set(floatBuffers[i], pos);
+      pos += floatBuffers[i].length;
+    }
+    for (let i = 0; i < newLen; i++) {
+      const srcIdx = i * ratio;
+      const idx0 = Math.floor(srcIdx);
+      const idx1 = Math.min(idx0 + 1, totalLength - 1);
+      const frac = srcIdx - idx0;
+      samples[i] = flat[idx0] * (1 - frac) + flat[idx1] * frac;
+    }
+  } else {
+    samples = new Float32Array(totalLength);
+    let pos = 0;
+    for (let i = 0; i < floatBuffers.length; i++) {
+      samples.set(floatBuffers[i], pos);
+      pos += floatBuffers[i].length;
+    }
+  }
+
+  const pcmBuffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(pcmBuffer);
+
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++, offset += 2) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+function _cleanupVoiceCapture() {
+  try {
+    if (state.wavRecorder) {
+      state.wavRecorder.processor?.disconnect();
+      state.wavRecorder.source?.disconnect();
+      state.wavRecorder.gain?.disconnect();
+      state.wavRecorder.stream?.getTracks().forEach(t => t.stop());
+      state.wavRecorder.ctx?.close().catch(() => {});
+    }
+  } catch (e) {}
+  state.wavRecorder = null;
+}
 
 async function startVoiceRecording() {
   if (state.isRecording) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showToast("⚠️ Trình duyệt chặn Micro trên HTTP ngoài mạng. Hãy cấu hình cờ chrome://flags hoặc dùng HTTPS!", 6000);
+    showToast("⚠️ Thiết bị chưa hỗ trợ truy cập Micro!", 5000);
     return;
   }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    state.mediaRecorder = new MediaRecorder(stream);
     state.audioChunks = [];
+    state.mediaRecorder = null;
+    state.wavRecorder = null;
 
-    state.mediaRecorder.ondataavailable = e => {
-      if (e.data.size > 0) state.audioChunks.push(e.data);
-    };
+    let useMediaRecorder = false;
+    if (typeof MediaRecorder !== 'undefined') {
+      try {
+        const mr = new MediaRecorder(stream);
+        mr.ondataavailable = e => {
+          if (e.data && e.data.size > 0) state.audioChunks.push(e.data);
+        };
+        mr.onstop = () => {
+          stream.getTracks().forEach(track => track.stop());
+        };
+        mr.start();
+        state.mediaRecorder = mr;
+        useMediaRecorder = true;
+      } catch (mrErr) {
+        // WebKit2GTK trên Linux Desktop không hỗ trợ MediaRecorder -> chuyển sang WebAudio WAV
+        useMediaRecorder = false;
+      }
+    }
 
-    state.mediaRecorder.onstop = async () => {
-      stream.getTracks().forEach(track => track.stop());
-    };
+    if (!useMediaRecorder) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const gain = ctx.createGain();
+      gain.gain.value = 0; // Tắt âm vọng ra loa khi đang thu
+      const pcmChunks = [];
+      processor.onaudioprocess = e => {
+        const input = e.inputBuffer.getChannelData(0);
+        pcmChunks.push(new Float32Array(input));
+      };
+      source.connect(processor);
+      processor.connect(gain);
+      gain.connect(ctx.destination);
+      state.wavRecorder = {
+        ctx,
+        stream,
+        source,
+        processor,
+        gain,
+        pcmChunks,
+        sampleRate: ctx.sampleRate || 44100
+      };
+    }
 
-    state.mediaRecorder.start();
     state.isRecording = true;
     state.recordStartTime = Date.now();
 
     const bar = document.getElementById('voiceRecordingBar');
     if (bar) bar.classList.add('active');
 
+    const timer = document.getElementById('recordTimer');
+    if (timer) timer.innerText = '00:00';
     state.recordTimerInterval = setInterval(() => {
       const elapsed = Math.floor((Date.now() - state.recordStartTime) / 1000);
       const mins = String(Math.floor(elapsed / 60)).padStart(2, '0');
       const secs = String(elapsed % 60).padStart(2, '0');
-      const timer = document.getElementById('recordTimer');
       if (timer) timer.innerText = `${mins}:${secs}`;
     }, 1000);
 
   } catch (err) {
-    showToast("Không thể truy cập Microphone! Vui lòng cấp quyền ghi âm.");
+    console.error("Lỗi mở Microphone:", err);
+    if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+      showToast("Không thể truy cập Microphone! Vui lòng cấp quyền ghi âm.");
+    } else if (err && err.name === 'NotFoundError') {
+      showToast("Không tìm thấy thiết bị Micro trên máy tính!");
+    } else {
+      showToast(`Lỗi ghi âm (${err?.name || 'Error'}): ${err?.message || 'Không thể mở Micro'}`);
+    }
   }
 }
 
 function cancelVoiceRecording() {
-  if (!state.isRecording || !state.mediaRecorder) return;
+  if (!state.isRecording) return;
   clearInterval(state.recordTimerInterval);
   state.isRecording = false;
-  state.mediaRecorder.stop();
+  if (state.mediaRecorder) {
+    try { state.mediaRecorder.stop(); } catch (e) {}
+    state.mediaRecorder = null;
+  }
+  _cleanupVoiceCapture();
   const bar = document.getElementById('voiceRecordingBar');
   if (bar) bar.classList.remove('active');
   showToast("Đã hủy ghi âm.");
 }
 
+async function _uploadRecordedAudioFile(file, durationSec = 0) {
+  if (!file || !state.currentConversationId) return;
+
+  // ✨ OPTIMISTIC UI: Hiện ngay đoạn ghi âm lên khung chat không cần chờ server/reload
+  const now = new Date();
+  const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const tempMsgId = Date.now();
+  const localBlobUrl = URL.createObjectURL(file);
+  const mins = Math.floor(durationSec / 60);
+  const secs = String(Math.max(1, durationSec % 60)).padStart(2, '0');
+  const formattedDur = `${mins}:${secs}`;
+
+  const optimisticMsg = {
+    id: tempMsgId,
+    temp_id: tempMsgId,
+    conversation_id: state.currentConversationId,
+    sender_id: state.currentUser?.id || 0,
+    sender_name: state.currentUser?.display_name || state.currentUser?.username || 'Tôi',
+    sender_avatar: state.currentUser?.avatar_url || '',
+    is_me: true,
+    message_type: 'audio',
+    content: 'Tin nhắn thoại ghi âm',
+    attachment_url: localBlobUrl,
+    attachment_name: file.name,
+    formatted_duration: formattedDur,
+    formatted_time: timeStr,
+    timestamp: timeStr,
+    created_at: now.toISOString(),
+    is_recalled: false,
+    reactions: []
+  };
+
+  state.messages.push(optimisticMsg);
+  state.lastMessageId = tempMsgId;
+  appendMessageToTimeline(optimisticMsg);
+  scrollChatToBottom();
+  playNotificationSound();
+
+  const currentConv = state.conversations.find(c => c.id === state.currentConversationId);
+  if (currentConv) {
+    currentConv.last_message = { preview: '🎙️ Tin nhắn thoại', type: 'audio', time_ago: timeStr };
+    currentConv.time_label = timeStr;
+    renderConversationsList();
+  }
+
+  const formData = new FormData();
+  formData.append('message_type', 'audio');
+  formData.append('attachment', file);
+  formData.append('file', file);
+  formData.append('content', 'Tin nhắn thoại ghi âm');
+
+  if (state.replyingTo) {
+    formData.append('reply_to_id', state.replyingTo.id);
+    cancelReply();
+  }
+
+  try {
+    const res = await fetch(`/api/conversations/${state.currentConversationId}/send/`, {
+      method: 'POST',
+      headers: { 'X-CSRFToken': getCookie('csrftoken') },
+      body: formData
+    });
+    const newMsg = await res.json();
+    if (res.ok) {
+      if (newMsg && newMsg.id) {
+        optimisticMsg.id = newMsg.id;
+      }
+      showToast("Đã gửi tin nhắn thoại thành công!");
+    } else {
+      showToast(newMsg?.error || "Gửi bản ghi âm thất bại!");
+    }
+  } catch (err) {
+    showToast("Lỗi khi gửi bản ghi âm!");
+  }
+}
+
 async function stopAndSendVoiceRecording() {
-  if (!state.isRecording || !state.mediaRecorder) return;
+  if (!state.isRecording) return;
   clearInterval(state.recordTimerInterval);
+  const elapsedSec = state.recordStartTime ? Math.max(1, Math.round((Date.now() - state.recordStartTime) / 1000)) : 1;
   state.isRecording = false;
   const bar = document.getElementById('voiceRecordingBar');
   if (bar) bar.classList.remove('active');
 
-  state.mediaRecorder.onstop = async () => {
-    const audioBlob = new Blob(state.audioChunks, { type: 'audio/webm' });
-    const file = new File([audioBlob], `voice_${Date.now()}.webm`, { type: 'audio/webm' });
+  if (state.wavRecorder) {
+    const { pcmChunks, sampleRate } = state.wavRecorder;
+    _cleanupVoiceCapture();
+    const wavBlob = _encodeWavBlob(pcmChunks, sampleRate);
+    const file = new File([wavBlob], `voice_${Date.now()}.wav`, { type: 'audio/wav' });
+    await _uploadRecordedAudioFile(file, elapsedSec);
+    return;
+  }
 
-    const formData = new FormData();
-    formData.append('message_type', 'audio');
-    formData.append('attachment', file);
-    formData.append('file', file);
-    formData.append('content', 'Tin nhắn thoại ghi âm');
-
-    if (state.replyingTo) {
-      formData.append('reply_to_id', state.replyingTo.id);
-      cancelReply();
-    }
-
-    showToast("Đang gửi tin nhắn thoại...");
-    try {
-      const res = await fetch(`/api/conversations/${state.currentConversationId}/send/`, {
-        method: 'POST',
-        headers: { 'X-CSRFToken': getCookie('csrftoken') },
-        body: formData
-      });
-      const newMsg = await res.json();
-      if (res.ok) {
-        state.messages.push(newMsg);
-        state.lastMessageId = newMsg.id;
-        renderTimeline();
-        scrollChatToBottom();
-        playNotificationSound();
-        loadConversations();
-        showToast("Đã gửi tin nhắn thoại thành công!");
-      }
-    } catch (err) {
-      showToast("Lỗi khi gửi bản ghi âm!");
-    }
-  };
-
-  state.mediaRecorder.stop();
+  if (state.mediaRecorder) {
+    const recorder = state.mediaRecorder;
+    state.mediaRecorder = null;
+    recorder.onstop = async () => {
+      try { recorder.stream?.getTracks().forEach(t => t.stop()); } catch (e) {}
+      const audioBlob = new Blob(state.audioChunks, { type: 'audio/webm' });
+      const file = new File([audioBlob], `voice_${Date.now()}.webm`, { type: 'audio/webm' });
+      await _uploadRecordedAudioFile(file, elapsedSec);
+    };
+    recorder.stop();
+  }
 }
 
 // ==============================================================================
@@ -3776,12 +4052,14 @@ async function sendPastedImage() {
     if (res.ok) {
       closeModal('pasteImagePreviewModal');
       state.pastedImageFile = null;
-      state.messages.push(newMsg);
-      state.lastMessageId = newMsg.id;
-      renderTimeline();
-      scrollChatToBottom();
+      if (newMsg && newMsg.id) {
+        state.messages.push(newMsg);
+        state.lastMessageId = newMsg.id;
+        appendMessageToTimeline(newMsg);
+        scrollChatToBottom();
+      }
       playNotificationSound();
-      loadConversations();
+      scheduleLoadConversations();
       showToast('Đã gửi hình ảnh thành công!');
     } else {
       showToast(newMsg.error || 'Gửi ảnh thất bại!');
@@ -3890,25 +4168,27 @@ function handleWebSocketMessage(data) {
     const newMsg = data.message;
     if (!newMsg) return;
 
-    // 1. Kiểm tra nếu là tin nhắn do chính mình gửi vừa được hiển thị optimistic
-    const existingIndex = state.messages.findIndex(m => 
-      m.id === newMsg.id || 
-      (m.is_me && (
-        (m.content && m.content === newMsg.content) ||
-        (m.attachment_name && m.attachment_name === newMsg.attachment_name) ||
-        (m.message_type === newMsg.message_type && Math.abs(new Date(m.created_at || 0) - new Date(newMsg.created_at || Date.now())) < 15000)
-      ))
-    );
+    // 1. Chỉ khớp với tin nhắn trùng ID hoặc tin nhắn optimistic đang chờ (id >= 1000000000000)
+    const existingIndex = state.messages.findIndex(m => {
+      if (m.id === newMsg.id) return true;
+      const isPendingOptimistic = m.is_me && (m.id >= 1000000000000 || (m.temp_id && m.temp_id === m.id));
+      if (!isPendingOptimistic) return false;
+      if (m.attachment_name && newMsg.attachment_name && m.attachment_name === newMsg.attachment_name) return true;
+      if (m.message_type === newMsg.message_type && m.content === newMsg.content &&
+          Math.abs(new Date(m.created_at || 0) - new Date(newMsg.created_at || Date.now())) < 20000) {
+        return true;
+      }
+      return false;
+    });
 
     if (existingIndex !== -1) {
-      // Cập nhật ID chính thức từ server, đồng thời cập nhật data-msg-id trong DOM
+      // Cập nhật ID chính thức từ server, đồng thời cập nhật data-msg-id trong DOM (không render lại toàn bộ)
       const oldId = state.messages[existingIndex].id;
       state.messages[existingIndex].id = newMsg.id;
       state.messages[existingIndex].temp_id = oldId;
       if (newMsg.formatted_time) state.messages[existingIndex].formatted_time = newMsg.formatted_time;
       if (newMsg.attachment_url) state.messages[existingIndex].attachment_url = newMsg.attachment_url;
 
-      // Cập nhật lại DOM row để các nút reaction và menu thao tác nhận đúng ID thực tế của CSDL
       const oldRow = document.querySelector(`.message-row[data-msg-id="${oldId}"]`);
       if (oldRow) {
         oldRow.dataset.msgId = newMsg.id;
@@ -3918,13 +4198,19 @@ function handleWebSocketMessage(data) {
             el.setAttribute('onclick', onclickAttr.replaceAll(String(oldId), String(newMsg.id)));
           }
         });
+        if (newMsg.attachment_url) {
+          const playBtn = oldRow.querySelector('.audio-play-btn');
+          if (playBtn) {
+            playBtn.setAttribute('onclick', `togglePlayAudio(this, '${newMsg.attachment_url}')`);
+          }
+        }
       }
     } else {
-      // 2. Tin nhắn mới từ đối phương hoặc tin nhắn đến cuộc trò chuyện hiện tại
+      // 2. Tin nhắn mới từ đối phương hoặc tin nhắn mới chưa có optimistic trong cuộc trò chuyện hiện tại
       if (parseInt(newMsg.conversation_id) === parseInt(state.currentConversationId)) {
         state.messages.push(newMsg);
         state.lastMessageId = newMsg.id;
-        renderTimeline();
+        appendMessageToTimeline(newMsg);
         scrollChatToBottom();
         if (!newMsg.is_me) {
           playNotificationSound();
@@ -3932,7 +4218,7 @@ function handleWebSocketMessage(data) {
         }
       }
     }
-    loadConversations();
+    scheduleLoadConversations();
   } else if (type === 'pong') {
     const now = Date.now();
     const rtt = Math.max(1, now - (data.client_timestamp || now));
@@ -3956,7 +4242,7 @@ function handleWebSocketMessage(data) {
     const msg = state.messages.find(m => parseInt(m.id) === parseInt(data.message_id));
     if (msg) {
       msg.reactions = data.reactions;
-      renderTimeline();
+      updateMessageRowReactions(msg);
       if (data.reactions && data.reactions.length > 0) {
         const lastReact = data.reactions[data.reactions.length - 1];
         triggerFloatingReaction(data.message_id, lastReact.emoji);
@@ -3967,7 +4253,7 @@ function handleWebSocketMessage(data) {
     if (msg) {
       msg.is_recalled = true;
       msg.content = data.content || "Tin nhắn đã được thu hồi";
-      renderTimeline();
+      updateMessageRowRecalled(msg);
     }
   } else if (type === 'message_pinned') {
     if (state.currentConversation && (!data.conversation_id || parseInt(state.currentConversation.id) === parseInt(data.conversation_id))) {

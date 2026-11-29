@@ -1636,12 +1636,46 @@ def find_chromium_browser():
     return None
 
 
+def _attach_gtk_webview_permissions(window):
+    """Gắn hook tự động cấp quyền WebView gốc (Micro, Camera, GPS, Clipboard) ngay khi WebView sẵn sàng."""
+    try:
+        if sys.platform.startswith("linux"):
+            from webview.platforms.gtk import BrowserView
+
+            bv = BrowserView.instances.get(window.uid)
+            if bv and getattr(bv, "webview", None):
+                if not getattr(bv.webview, "_vku_perm_hooked", False):
+                    def _on_permission_request(wv, request):
+                        try:
+                            request.allow()
+                            return True
+                        except Exception:
+                            return False
+
+                    bv.webview.connect("permission-request", _on_permission_request)
+                    bv.webview._vku_perm_hooked = True
+    except Exception:
+        pass
+
+
+def _configure_pywebview_runtime(window):
+    """Đảm bảo hook quyền được gắn dù callback before_show chạy trước hay sau."""
+    try:
+        window.events.before_show.wait(10)
+        if sys.platform.startswith("linux"):
+            from gi.repository import GLib
+            GLib.idle_add(lambda: (_attach_gtk_webview_permissions(window), False)[-1])
+    except Exception:
+        pass
+
+
 def main():
     server_host = DEFAULT_SERVER_HOST
     server_port = DEFAULT_SERVER_PORT
     profile_num = "1"
+    use_browser_mode = "--browser" in sys.argv
 
-    args = sys.argv[1:]
+    args = [a for a in sys.argv[1:] if a != "--browser"]
     if len(args) >= 1:
         first = args[0].strip()
         if "." in first or first.isalpha():
@@ -1653,7 +1687,7 @@ def main():
                 server_host = args[1].strip()
 
     print("=" * 70)
-    print("🚀 KHỞI ĐỘNG VKU NETCHAT DESKTOP (100% TCP SOCKET :5555)")
+    print("🚀 KHỞI ĐỘNG VKU NETCHAT DESKTOP (PYWEBVIEW + TCP SOCKET :5555)")
     print("=" * 70)
     print(f"  📡 Máy chủ Socket TCP: {server_host}:{server_port}")
     print(f"  👤 Profile người dùng: {profile_num}")
@@ -1694,7 +1728,7 @@ def main():
 
     threading.Thread(target=run_ws, daemon=True).start()
 
-    # 3. Khởi tạo Local HTTP Server (phục vụ giao diện Zalo PC cục bộ)
+    # 3. Khởi tạo Local HTTP Server (phục vụ giao diện Desktop cục bộ)
     http_port = get_free_port(48000)
     LocalUIRequestHandler.client_bridge = bridge
     LocalUIRequestHandler.ws_port = ws_port
@@ -1704,12 +1738,62 @@ def main():
 
     target_url = f"http://127.0.0.1:{http_port}/auth/?logout=1"
 
-    # 4. Mở cửa sổ Ứng dụng Desktop Zalo PC Native
+    # 4. Mở cửa sổ Ứng dụng Desktop độc lập qua PyWebView (tiến trình Python riêng biệt, không dùng trình duyệt ngoài)
+    if not use_browser_mode:
+        try:
+            import webview
+            webview.settings["ALLOW_DOWNLOADS"] = True
+            webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
+
+            storage_dir = os.path.expanduser(f"~/.config/vku_netchat_webview_profile_{profile_num}")
+            os.makedirs(storage_dir, exist_ok=True)
+
+            win_x = 80 if profile_num == "1" else 140
+            win_y = 40 if profile_num == "1" else 80
+
+            print("[*] Đang mở cửa sổ ứng dụng Desktop độc lập bằng PyWebView...")
+            window = webview.create_window(
+                title=f"VKU NetChat Desktop - TCP Socket :5555 ({server_host}) [Profile {profile_num}]",
+                url=target_url,
+                width=1260,
+                height=840,
+                x=win_x,
+                y=win_y,
+                min_size=(920, 620),
+                resizable=True,
+                text_select=True,
+            )
+            window.events.before_show += lambda: _attach_gtk_webview_permissions(window)
+            webview.start(
+                func=_configure_pywebview_runtime,
+                args=(window,),
+                private_mode=False,
+                storage_path=storage_dir,
+            )
+            bridge.should_stop = True
+            bridge.is_connected = False
+            try:
+                if bridge.tcp_sock:
+                    bridge.tcp_sock.close()
+            except Exception:
+                pass
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            return
+        except KeyboardInterrupt:
+            bridge.should_stop = True
+            bridge.is_connected = False
+            return
+        except Exception as e:
+            print(f"[!] Không thể mở cửa sổ PyWebView ({e}), chuyển sang chế độ dự phòng...")
+
+    # Dự phòng (chỉ chạy khi truyền --browser hoặc hệ thống thiếu WebView engine)
     browser_bin = find_chromium_browser()
     if browser_bin:
         profile_dir = os.path.expanduser(f"~/.config/zalo_desktop_profile_{profile_num}")
         os.makedirs(profile_dir, exist_ok=True)
-        # Dọn dẹp lock cũ nếu có
         for lk in ["SingletonLock", "SingletonSocket", "SingletonCookie"]:
             try:
                 os.remove(os.path.join(profile_dir, lk))
@@ -1717,7 +1801,7 @@ def main():
                 pass
 
         try:
-            print(f"[*] Mở cửa sổ VKU NetChat qua {os.path.basename(browser_bin)} (App Mode)...")
+            print(f"[*] Mở cửa sổ VKU NetChat dự phòng qua {os.path.basename(browser_bin)} (App Mode)...")
             cmd = [
                 browser_bin,
                 f"--app={target_url}",
@@ -1736,7 +1820,6 @@ def main():
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             t_start = time.time()
             proc.wait()
-            # Nếu tiến trình thoát quá sớm (do Chrome chuyển sang session có sẵn), giữ bridge chạy để duy trì socket
             if time.time() - t_start < 2.0:
                 print("[*] Cửa sổ VKU NetChat đang mở trên màn hình...")
                 while bridge.is_connected:
@@ -1752,24 +1835,7 @@ def main():
             bridge.is_connected = False
             return
         except Exception as e:
-            print(f"[!] Lỗi mở App Mode: {e}")
-
-    # Fallback qua PyWebView
-    try:
-        import webview
-        print("[*] Mở cửa sổ Desktop qua PyWebView...")
-        window = webview.create_window(
-            title=f"VKU NetChat - Socket TCP 5555 ({server_host})",
-            url=target_url,
-            width=1240,
-            height=820,
-            resizable=True
-        )
-        webview.start()
-        bridge.is_connected = False
-        return
-    except Exception as e:
-        print(f"[!] Lỗi PyWebView: {e}")
+            print(f"[!] Lỗi mở App Mode dự phòng: {e}")
 
     # Fallback cuối cùng
     import webbrowser

@@ -558,6 +558,7 @@ body.dark-theme .chat-header {
 .chat-timeline {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 16px 24px;
   display: flex;
   flex-direction: column;
@@ -584,11 +585,14 @@ body.dark-theme .chat-header {
   align-items: flex-start;
   gap: 10px;
   max-width: 80%;
-  animation: fadeIn 0.2s ease;
+  animation: fadeIn 0.14s ease;
+}
+.chat-timeline.no-row-anim .message-row {
+  animation: none;
 }
 @keyframes fadeIn {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .message-row.other {
@@ -718,8 +722,10 @@ body.dark-theme .chat-header {
 }
 .msg-image-card img {
   width: 100%;
+  min-height: 80px;
   height: auto;
   display: block;
+  background: rgba(0, 0, 0, 0.04);
 }
 
 /* Audio Voice Note Message */

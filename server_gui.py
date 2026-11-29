@@ -173,9 +173,9 @@ class ServerMainWindow(QMainWindow):
 
         # Brand / Title
         brand_box = QVBoxLayout()
-        title_label = QLabel("🛡️ ZALO SERVER DASHBOARD")
+        title_label = QLabel("🛡️ VKU NETCHAT SERVER DASHBOARD")
         title_label.setObjectName("lblHeaderTitle")
-        sub_label = QLabel("Hệ Thống Máy Chủ Socket TCP (:5555) & WebRTC Signaling (:8000) | Đồ Án LTM")
+        sub_label = QLabel("Hệ Thống Máy Chủ Socket TCP (:5555) & WebRTC Signaling | Đồ Án LTM")
         sub_label.setObjectName("lblHeaderSub")
         brand_box.addWidget(title_label)
         brand_box.addWidget(sub_label)
@@ -213,25 +213,26 @@ class ServerMainWindow(QMainWindow):
 
     def create_metric_card(self, title: str, val: str, sub: str, bg: str, fg: str) -> QFrame:
         card = QFrame()
-        card.setFixedSize(175, 74)
+        card.setObjectName("metricCard")
+        card.setMinimumSize(175, 78)
+        card.setMaximumHeight(84)
         card.setStyleSheet(f"""
-            QFrame {{
+            QFrame#metricCard {{
                 background-color: {bg};
                 border: 1px solid #cbd5e1;
                 border-radius: 10px;
-                padding: 6px 10px;
             }}
         """)
         vbox = QVBoxLayout(card)
-        vbox.setContentsMargins(6, 6, 6, 6)
+        vbox.setContentsMargins(12, 8, 12, 8)
         vbox.setSpacing(2)
 
         lbl_t = QLabel(title)
-        lbl_t.setStyleSheet("font-size: 11px; font-weight: bold; color: #64748b;")
+        lbl_t.setStyleSheet("font-size: 11px; font-weight: bold; color: #64748b; background: transparent; border: none;")
         lbl_v = QLabel(val)
-        lbl_v.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {fg};")
+        lbl_v.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {fg}; background: transparent; border: none;")
         lbl_s = QLabel(sub)
-        lbl_s.setStyleSheet("font-size: 11px; color: #64748b;")
+        lbl_s.setStyleSheet("font-size: 11px; color: #64748b; background: transparent; border: none;")
 
         vbox.addWidget(lbl_t)
         vbox.addWidget(lbl_v)
@@ -264,8 +265,8 @@ class ServerMainWindow(QMainWindow):
 
         layout.addStretch()
 
-        # Nút Mở Zalo Desktop Native (Giao diện Zalo PC đẹp chuẩn)
-        btn_open_client = QPushButton("💬 Mở Zalo Desktop (PC)")
+        # Nút Mở VKU NetChat Desktop Native (PyWebView)
+        btn_open_client = QPushButton("💬 Mở Desktop Client")
         btn_open_client.setObjectName("btnClient")
         btn_open_client.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_open_client.clicked.connect(lambda: self.launch_desktop_client("1"))
@@ -283,10 +284,6 @@ class ServerMainWindow(QMainWindow):
         btn_open_pyqt.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_open_pyqt.clicked.connect(self.launch_pyqt_client)
         layout.addWidget(btn_open_pyqt)
-        btn_open_client2.setObjectName("btnSecondary")
-        btn_open_client2.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_open_client2.clicked.connect(lambda: self.launch_desktop_client("2"))
-        layout.addWidget(btn_open_client2)
 
         return card
 
@@ -530,17 +527,17 @@ class ServerMainWindow(QMainWindow):
 
         if is_running:
             self.card_socket.lbl_val.setText("HOẠT ĐỘNG 🟢")
-            self.card_socket.lbl_val.setStyleSheet("font-size: 15px; font-weight: 800; color: #15803d;")
+            self.card_socket.lbl_val.setStyleSheet("font-size: 15px; font-weight: 800; color: #15803d; background: transparent; border: none;")
             self.card_socket.setStyleSheet("""
-                QFrame { background-color: #f0fdf4; border: 1px solid #86efac; border-radius: 10px; padding: 6px 10px; }
+                QFrame#metricCard { background-color: #f0fdf4; border: 1px solid #86efac; border-radius: 10px; }
             """)
             self.lbl_footer_status.setText("● Socket Server đang lắng nghe trên cổng 5555...")
             self.lbl_footer_status.setStyleSheet("color: #16a34a; font-size: 12px; font-weight: bold;")
         else:
             self.card_socket.lbl_val.setText("ĐÃ DỪNG 🔴")
-            self.card_socket.lbl_val.setStyleSheet("font-size: 15px; font-weight: 800; color: #991b1b;")
+            self.card_socket.lbl_val.setStyleSheet("font-size: 15px; font-weight: 800; color: #991b1b; background: transparent; border: none;")
             self.card_socket.setStyleSheet("""
-                QFrame { background-color: #fee2e2; border: 1px solid #fca5a5; border-radius: 10px; padding: 6px 10px; }
+                QFrame#metricCard { background-color: #fee2e2; border: 1px solid #fca5a5; border-radius: 10px; }
             """)
             self.lbl_footer_status.setText("● Server đã dừng")
             self.lbl_footer_status.setStyleSheet("color: #64748b; font-size: 12px;")
@@ -549,21 +546,32 @@ class ServerMainWindow(QMainWindow):
         """Cập nhật giao diện khi trạng thái Web Server thay đổi."""
         if is_running:
             self.card_web.lbl_val.setText("HOẠT ĐỘNG 🟢")
-            self.card_web.lbl_val.setStyleSheet("font-size: 15px; font-weight: 800; color: #15803d;")
+            self.card_web.lbl_val.setStyleSheet("font-size: 15px; font-weight: 800; color: #15803d; background: transparent; border: none;")
             self.card_web.setStyleSheet("""
-                QFrame { background-color: #f0fdf4; border: 1px solid #86efac; border-radius: 10px; padding: 6px 10px; }
+                QFrame#metricCard { background-color: #f0fdf4; border: 1px solid #86efac; border-radius: 10px; }
             """)
         else:
             self.card_web.lbl_val.setText("ĐÃ DỪNG ⚪")
-            self.card_web.lbl_val.setStyleSheet("font-size: 15px; font-weight: 800; color: #475569;")
+            self.card_web.lbl_val.setStyleSheet("font-size: 15px; font-weight: 800; color: #475569; background: transparent; border: none;")
             self.card_web.setStyleSheet("""
-                QFrame { background-color: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 10px; padding: 6px 10px; }
+                QFrame#metricCard { background-color: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 10px; }
             """)
 
     def on_receive_clients(self, clients: list):
-        """Cập nhật bảng danh sách client và thẻ thống kê."""
+        """Cập nhật bảng danh sách client và thẻ thống kê (tránh xóa lựa chọn nếu không thay đổi)."""
         self.card_clients_count.lbl_val.setText(str(len(clients)))
+        snapshot = [(c.get("nickname"), c.get("ip"), c.get("port"), c.get("joined_at")) for c in clients]
+        if getattr(self, "_last_clients_snapshot", None) == snapshot:
+            return
+        self._last_clients_snapshot = snapshot
+
+        selected_nick = None
+        curr_row = self.table_clients.currentRow()
+        if curr_row >= 0 and self.table_clients.item(curr_row, 0):
+            selected_nick = self.table_clients.item(curr_row, 0).text().replace("👤  ", "").strip()
+
         self.table_clients.setRowCount(len(clients))
+        dark_fg = QColor("#0f172a")
 
         for row, info in enumerate(clients):
             nick = info.get("nickname", "Unknown")
@@ -577,6 +585,9 @@ class ServerMainWindow(QMainWindow):
             item_port = QTableWidgetItem(port)
             item_joined = QTableWidgetItem(joined)
 
+            for item in (item_nick, item_ip, item_port, item_joined):
+                item.setForeground(dark_fg)
+
             item_ip.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             item_port.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             item_joined.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -585,6 +596,9 @@ class ServerMainWindow(QMainWindow):
             self.table_clients.setItem(row, 1, item_ip)
             self.table_clients.setItem(row, 2, item_port)
             self.table_clients.setItem(row, 3, item_joined)
+
+            if selected_nick and nick == selected_nick:
+                self.table_clients.selectRow(row)
 
     def kick_selected_client(self):
         """Kick client đang chọn trong bảng."""
@@ -769,16 +783,21 @@ class ServerMainWindow(QMainWindow):
         item_type.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         item_enc.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        # Đổi màu cảnh báo nổi bật nếu có dấu hiệu vi phạm
+        # Đổi màu chữ rõ ràng (tránh lỗi chữ trắng trên nền trắng khi HĐH dùng Dark Mode)
         if is_violation:
             warn_bg = QColor("#fef2f2")
             warn_fg = QColor("#b91c1c")
             for item in (item_ts, item_sender, item_target, item_type, item_content, item_enc):
                 item.setBackground(warn_bg)
                 item.setForeground(warn_fg)
-        elif is_enc:
-            enc_fg = QColor("#0284c7")
-            item_enc.setForeground(enc_fg)
+        else:
+            normal_bg = QColor("#ffffff")
+            normal_fg = QColor("#0f172a")
+            for item in (item_ts, item_sender, item_target, item_type, item_content, item_enc):
+                item.setBackground(normal_bg)
+                item.setForeground(normal_fg)
+            if is_enc:
+                item_enc.setForeground(QColor("#0284c7"))
 
         self.table_chat_monitor.setItem(row, 0, item_ts)
         self.table_chat_monitor.setItem(row, 1, item_sender)
@@ -910,7 +929,11 @@ class ServerMainWindow(QMainWindow):
         self.setStyleSheet("""
             QMainWindow {
                 background-color: #f1f5f9;
+                color: #0f172a;
                 font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial;
+            }
+            QWidget {
+                color: #0f172a;
             }
             QLabel#lblHeaderTitle {
                 font-size: 20px;
@@ -1032,17 +1055,39 @@ class ServerMainWindow(QMainWindow):
                 padding: 7px 12px;
                 font-size: 13px;
                 background-color: #f8fafc;
+                color: #0f172a;
             }
             QLineEdit:focus {
                 border: 2px solid #0068ff;
                 background-color: #ffffff;
+                color: #0f172a;
             }
             QTableWidget {
                 border: 1px solid #e2e8f0;
                 border-radius: 8px;
                 background-color: #ffffff;
+                color: #0f172a;
                 gridline-color: #f1f5f9;
                 font-size: 12px;
+                selection-background-color: #dbeafe;
+                selection-color: #1e3a8a;
+            }
+            QTableWidget::item {
+                color: #0f172a;
+                padding: 4px 6px;
+            }
+            QTableWidget::item:selected {
+                background-color: #dbeafe;
+                color: #1e3a8a;
+            }
+            QMenu {
+                background-color: #ffffff;
+                color: #0f172a;
+                border: 1px solid #cbd5e1;
+            }
+            QMenu::item:selected {
+                background-color: #e0f2fe;
+                color: #0369a1;
             }
             QTabWidget::pane {
                 border: 1px solid #e2e8f0;
