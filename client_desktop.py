@@ -124,6 +124,24 @@ class ZaloTCPClient:
                 self.tcp_sock.close()
             except Exception:
                 pass
+            self.tcp_sock = None
+
+    def ensure_connected(self, host: str | None = None, port: int | str | None = None) -> bool:
+        """Đảm bảo kết nối TCP tới đúng IP và Port người dùng nhập trên giao diện."""
+        target_host = (host or self.server_host or DEFAULT_SERVER_HOST).strip()
+        try:
+            target_port = int(port) if port else self.server_port
+        except (TypeError, ValueError):
+            target_port = DEFAULT_SERVER_PORT
+
+        if self.is_connected and self.tcp_sock and self.server_host == target_host and self.server_port == target_port:
+            return True
+
+        # Nếu đổi IP/Port hoặc chưa kết nối -> đóng socket cũ và mở kết nối mới
+        self.disconnect()
+        self.server_host = target_host
+        self.server_port = target_port
+        return self.connect()
 
     def send_tcp_packet(self, packet: dict) -> bool:
         if not self.tcp_sock or not self.is_connected:
@@ -797,11 +815,17 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
-        # 1. API Đăng nhập (Chuyển tiếp qua TCP Socket LOGIN)
+        # 1. API Đăng nhập (Chuyển tiếp qua TCP Socket LOGIN, hỗ trợ đổi IP/Port động từ UI)
         if path == "/api/login/":
             body = self.read_json_body()
             username = body.get("username", "").strip()
             password = body.get("password", "").strip()
+            req_host = (body.get("server_ip") or "").strip() or self.client_bridge.server_host
+            req_port = body.get("server_port") or self.client_bridge.server_port
+
+            if not self.client_bridge.ensure_connected(req_host, req_port):
+                self.send_json({"error": f"Không thể kết nối tới Máy chủ TCP {req_host}:{req_port}! Hãy kiểm tra IP và đảm bảo server_gui.py đang chạy."}, status=503)
+                return
 
             pkt = {
                 "type": protocol.MSG_TYPE_LOGIN,
@@ -829,6 +853,8 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             password = ""
             display_name = ""
             phone = ""
+            req_host = self.client_bridge.server_host
+            req_port = self.client_bridge.server_port
 
             if "application/json" in ctype:
                 body = self.read_json_body()
@@ -836,6 +862,8 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
                 password = body.get("password", "").strip()
                 display_name = body.get("display_name", "").strip()
                 phone = body.get("phone", "").strip()
+                req_host = (body.get("server_ip") or "").strip() or req_host
+                req_port = body.get("server_port") or req_port
             else:
                 # FormData
                 fields, _ = self.parse_form_data()
@@ -843,6 +871,12 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
                 password = fields.get("password", "").strip()
                 display_name = fields.get("display_name", "").strip()
                 phone = fields.get("phone", "").strip()
+                req_host = (fields.get("server_ip") or "").strip() or req_host
+                req_port = fields.get("server_port") or req_port
+
+            if not self.client_bridge.ensure_connected(req_host, req_port):
+                self.send_json({"error": f"Không thể kết nối tới Máy chủ TCP {req_host}:{req_port}!"}, status=503)
+                return
 
             pkt = {
                 "type": protocol.MSG_TYPE_REGISTER,
@@ -1536,8 +1570,10 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         content = content.replace("\" %}", "")
         content = content.replace("{% csrf_token %}", "<input type='hidden' name='csrfmiddlewaretoken' value='tcp_client_token'>")
 
-        # Tiêm cổng WebSocket nội bộ vào trang để JS tự động kết nối
-        ws_inject = f"<script>window.WS_PORT = {self.ws_port};</script>"
+        # Tiêm cổng WebSocket nội bộ & cấu hình máy chủ mặc định vào trang
+        s_host = self.client_bridge.server_host if self.client_bridge else DEFAULT_SERVER_HOST
+        s_port = self.client_bridge.server_port if self.client_bridge else DEFAULT_SERVER_PORT
+        ws_inject = f"<script>window.WS_PORT = {self.ws_port}; window.DEFAULT_SERVER_HOST = {json.dumps(s_host)}; window.DEFAULT_SERVER_PORT = {json.dumps(str(s_port))};</script>"
         content = content.replace("</head>", f"{ws_inject}\n</head>")
 
         body = content.encode("utf-8")
@@ -1693,16 +1729,11 @@ def main():
     print(f"  👤 Profile người dùng: {profile_num}")
     print("=" * 70)
 
-    # 1. Mở kết nối TCP Socket tới Server :5555
+    # 1. Thử mở kết nối TCP Socket tới Server :5555 (nếu chưa chạy, vẫn mở màn hình đăng nhập để người dùng nhập IP LAN)
     bridge = ZaloTCPClient(server_host, server_port)
     connected = bridge.connect()
     if not connected:
-        print("\n" + "!" * 70)
-        print(f"❌ LỖI: Không thể kết nối tới Máy chủ TCP Socket ({server_host}:{server_port})!")
-        print("👉 Vui lòng mở Terminal và khởi động Máy chủ trước:")
-        print("   python3 server.py")
-        print("!" * 70 + "\n")
-        return
+        print(f"[!] Chưa kết nối ngay tới {server_host}:{server_port} — mở màn hình Đăng nhập để bạn nhập IP Máy chủ TCP.")
 
     # 2. Khởi tạo Local WebSocket Server (để đẩy dữ liệu TCP nhận được vào UI)
     ws_port = get_free_port(48100)

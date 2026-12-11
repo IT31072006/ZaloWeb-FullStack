@@ -2688,19 +2688,20 @@ class ChatServer:
                 # NHÓM 4: BÁO HIỆU CUỘC GỌI WEBRTC P2P VOICE/VIDEO (CALL SIGNALING)
                 # ==============================================================================
 
-                # 1. Tín hiệu WebRTC Signal thống nhất (webrtc_signal: call_request, call_accept, call_reject, offer, answer, ice_candidate, call_end)
+                # 1. Tín hiệu WebRTC Signal thống nhất (webrtc_signal: call_request, call_accept, call_reject, offer, answer, ice_candidate, call_end, media_audio, media_video)
                 elif p_type in (protocol.MSG_TYPE_CALL_SIGNAL, "webrtc_signal"):
                     conv_id = packet.get("conversation_id")
                     target_user = packet.get("target", "").strip()
                     action = packet.get("action", "")
-                    u_curr = User.objects.filter(username=nickname).first() if HAS_DJANGO else None
+                    is_media_frame = action in ("media_audio", "media_video")
 
-                    # Gán thông tin người gửi chuẩn hóa
                     packet["sender"] = nickname
-                    packet["sender_id"] = u_curr.id if u_curr else 0
-                    packet["sender_name"] = u_curr.profile.get_display_name() if (u_curr and hasattr(u_curr, 'profile')) else nickname
-                    packet["sender_avatar"] = u_curr.profile.get_avatar_url() if (u_curr and hasattr(u_curr, 'profile')) else ""
-                    packet["timestamp"] = self.get_timestamp()
+                    if not is_media_frame:
+                        u_curr = User.objects.filter(username=nickname).first() if HAS_DJANGO else None
+                        packet["sender_id"] = u_curr.id if u_curr else 0
+                        packet["sender_name"] = u_curr.profile.get_display_name() if (u_curr and hasattr(u_curr, 'profile')) else nickname
+                        packet["sender_avatar"] = u_curr.profile.get_avatar_url() if (u_curr and hasattr(u_curr, 'profile')) else ""
+                        packet["timestamp"] = self.get_timestamp()
 
                     target_sockets = []
                     if target_user:
@@ -2720,11 +2721,12 @@ class ChatServer:
                         except Exception:
                             pass
 
-                    # Chuyển tiếp gói tin tín hiệu WebRTC cho các bên liên quan
+                    # Chuyển tiếp gói tin tín hiệu / luồng âm thanh-video cho các bên liên quan
                     for s in target_sockets:
                         protocol.send_packet(s, packet)
 
-                    self._log("WEBRTC", f"'{nickname}' -> {action} tới {len(target_sockets)} peer(s)")
+                    if not is_media_frame:
+                        self._log("WEBRTC", f"'{nickname}' -> {action} tới {len(target_sockets)} peer(s)")
 
                 # 2. Khung báo hiệu cuộc gọi cũ (CALL_REQ)
                 elif p_type == protocol.MSG_TYPE_CALL_REQ:

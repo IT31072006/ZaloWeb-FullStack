@@ -47,7 +47,16 @@ const state = {
   callInitiatorId: null,
   callConnected: false,
   currentCallType: 'video', // 'voice' or 'video'
+  activeCallConvId: null,
   pendingIncomingSignal: null,
+  callRelayActive: false,
+  callAudioCtx: null,
+  callAudioSource: null,
+  callAudioProcessor: null,
+  callAudioGain: null,
+  callVideoInterval: null,
+  remoteAudioCtx: null,
+  remoteAudioNextTime: 0,
   rtcConfig: {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
@@ -300,7 +309,12 @@ async function quickLogin(username, notify = true) {
         'Content-Type': 'application/json',
         'X-CSRFToken': getCookie('csrftoken'),
       },
-      body: JSON.stringify({ username: username, password: '123456' })
+      body: JSON.stringify({
+        username: username,
+        password: '123456',
+        server_ip: document.getElementById('authServerIp')?.value.trim() || localStorage.getItem('vku_server_ip') || '127.0.0.1',
+        server_port: document.getElementById('authServerPort')?.value.trim() || localStorage.getItem('vku_server_port') || '5555'
+      })
     });
     const data = await res.json();
     if (res.ok) {
@@ -410,6 +424,8 @@ async function handleAuthSubmit() {
     formData.append('password', password);
     formData.append('display_name', displayName);
     formData.append('phone', phone);
+    formData.append('server_ip', serverIp);
+    formData.append('server_port', serverPort);
     if (avatarInput && avatarInput.files && avatarInput.files.length > 0) {
       formData.append('avatar', avatarInput.files[0]);
     }
@@ -443,7 +459,7 @@ async function handleAuthSubmit() {
           'Content-Type': 'application/json',
           'X-CSRFToken': csrfToken,
         },
-        body: JSON.stringify({ username, password })
+        body: JSON.stringify({ username, password, server_ip: serverIp, server_port: serverPort })
       });
       const data = await res.json();
       if (res.ok) {
@@ -4650,8 +4666,191 @@ function updateCallStageUI(peerName, peerAvatar, statusText, isRinging = false) 
   }
 }
 
+function getActiveCallConvId() {
+  return state.activeCallConvId || state.pendingIncomingSignal?.conversation_id || state.currentConversationId;
+}
+
+function stopSocketCallMediaRelay() {
+  state.callRelayActive = false;
+  if (state.callVideoInterval) {
+    clearInterval(state.callVideoInterval);
+    state.callVideoInterval = null;
+  }
+  try {
+    state.callAudioProcessor?.disconnect();
+    state.callAudioSource?.disconnect();
+    state.callAudioGain?.disconnect();
+    state.callAudioCtx?.close().catch(() => {});
+  } catch (e) {}
+  state.callAudioProcessor = null;
+  state.callAudioSource = null;
+  state.callAudioGain = null;
+  state.callAudioCtx = null;
+
+  try {
+    state.remoteAudioCtx?.close().catch(() => {});
+  } catch (e) {}
+  state.remoteAudioCtx = null;
+  state.remoteAudioNextTime = 0;
+
+  const relayImg = document.getElementById('remoteRelayVideo');
+  if (relayImg) {
+    relayImg.style.display = 'none';
+    relayImg.removeAttribute('src');
+  }
+}
+
+function startSocketCallMediaRelay(isVideo) {
+  if (state.callRelayActive) return;
+  state.callRelayActive = true;
+  stopIncomingRingtone();
+
+  const liveDot = document.getElementById('callLiveDot');
+  const stageStatus = document.getElementById('callStageStatusText');
+  if (liveDot) liveDot.style.display = 'inline-block';
+  if (stageStatus) stageStatus.innerText = isVideo ? "Đang gọi Video trực tiếp (Socket TCP)" : "Đang gọi Thoại trực tiếp (Socket TCP)";
+
+  // 1. Thu âm thanh Micro real-time -> Downsample 8kHz Int16 PCM -> gửi qua Socket TCP
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx && state.localStream && state.localStream.getAudioTracks().length > 0) {
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      const source = ctx.createMediaStreamSource(state.localStream);
+      const processor = ctx.createScriptProcessor(2048, 1, 1);
+      const gain = ctx.createGain();
+      gain.gain.value = 0; // Tắt âm vọng tại chỗ
+
+      const srcRate = ctx.sampleRate || 44100;
+      const dstRate = 8000;
+      const ratio = srcRate / dstRate;
+
+      processor.onaudioprocess = (ev) => {
+        if (!state.callRelayActive || state.isMicMuted) return;
+        if (!state.chatSocket || state.chatSocket.readyState !== WebSocket.OPEN) return;
+        const activeConvId = getActiveCallConvId();
+        if (!activeConvId) return;
+
+        const input = ev.inputBuffer.getChannelData(0);
+        const outLen = Math.max(1, Math.floor(input.length / ratio));
+        const pcm16 = new Int16Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+          const s = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)] || 0));
+          pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+        }
+        const bytes = new Uint8Array(pcm16.buffer);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        const b64 = btoa(bin);
+
+        state.chatSocket.send(JSON.stringify({
+          type: 'webrtc_signal',
+          action: 'media_audio',
+          conversation_id: activeConvId,
+          pcm: b64,
+          sr: dstRate
+        }));
+      };
+
+      source.connect(processor);
+      processor.connect(gain);
+      gain.connect(ctx.destination);
+      state.callAudioCtx = ctx;
+      state.callAudioSource = source;
+      state.callAudioProcessor = processor;
+      state.callAudioGain = gain;
+    }
+  } catch (e) {
+    console.warn("[Call Relay] Lỗi khởi tạo luồng âm thanh Socket:", e);
+  }
+
+  // 2. Nếu là cuộc gọi Video -> nén khung hình JPEG từ localVideo (320x240, ~9 FPS) gửi qua Socket TCP
+  if (isVideo) {
+    const relayCanvas = document.createElement('canvas');
+    relayCanvas.width = 320;
+    relayCanvas.height = 240;
+    const rCtx = relayCanvas.getContext('2d');
+
+    state.callVideoInterval = setInterval(() => {
+      if (!state.callRelayActive || state.isCamOff) return;
+      if (!state.chatSocket || state.chatSocket.readyState !== WebSocket.OPEN) return;
+      const activeConvId = getActiveCallConvId();
+      const localVideo = document.getElementById('localVideo');
+      if (!activeConvId || !localVideo || localVideo.readyState < 2) return;
+      try {
+        rCtx.drawImage(localVideo, 0, 0, relayCanvas.width, relayCanvas.height);
+        const frameDataUrl = relayCanvas.toDataURL('image/jpeg', 0.45);
+        state.chatSocket.send(JSON.stringify({
+          type: 'webrtc_signal',
+          action: 'media_video',
+          conversation_id: activeConvId,
+          frame: frameDataUrl
+        }));
+      } catch (e) {}
+    }, 115);
+  }
+}
+
+function handleIncomingRelayAudio(data) {
+  if (!data || !data.pcm) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!state.remoteAudioCtx || state.remoteAudioCtx.state === 'closed') {
+      state.remoteAudioCtx = new AudioCtx();
+      state.remoteAudioNextTime = 0;
+    }
+    const ctx = state.remoteAudioCtx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+
+    const bin = atob(data.pcm);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const pcm16 = new Int16Array(bytes.buffer);
+    const sr = data.sr || 8000;
+
+    const audioBuf = ctx.createBuffer(1, pcm16.length, sr);
+    const channel = audioBuf.getChannelData(0);
+    for (let i = 0; i < pcm16.length; i++) {
+      channel[i] = pcm16[i] / 32768.0;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(ctx.destination);
+
+    const now = ctx.currentTime;
+    if (state.remoteAudioNextTime < now) {
+      state.remoteAudioNextTime = now + 0.04;
+    }
+    src.start(state.remoteAudioNextTime);
+    state.remoteAudioNextTime += audioBuf.duration;
+  } catch (e) {}
+}
+
+function handleIncomingRelayVideo(data) {
+  if (!data || !data.frame || state.peerCamOff) return;
+  const stage = document.getElementById('callVideoStage');
+  const avatarStage = document.getElementById('callAvatarStage');
+  const remoteVideo = document.getElementById('remoteVideo');
+  if (!stage) return;
+
+  let relayImg = document.getElementById('remoteRelayVideo');
+  if (!relayImg) {
+    relayImg = document.createElement('img');
+    relayImg.id = 'remoteRelayVideo';
+    relayImg.style.cssText = 'position:absolute; inset:0; width:100%; height:100%; object-fit:cover; z-index:1; background:#000;';
+    stage.insertBefore(relayImg, stage.firstChild);
+  }
+  relayImg.src = data.frame;
+  relayImg.style.display = 'block';
+  if (remoteVideo) remoteVideo.style.display = 'none';
+  if (avatarStage) avatarStage.style.display = 'none';
+}
+
 async function logCallRecord(callType, callStatus, duration, callerId) {
-  if (!state.currentConversationId) return;
+  const convId = getActiveCallConvId();
+  if (!convId) return;
   const payload = {
     call_type: callType || 'voice',
     call_status: callStatus || 'completed',
@@ -4663,13 +4862,13 @@ async function logCallRecord(callType, callStatus, duration, callerId) {
   if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
     state.chatSocket.send(JSON.stringify({
       type: 'call_log',
-      conversation_id: state.currentConversationId,
+      conversation_id: convId,
       ...payload
     }));
   } else {
     // 2. Fallback to REST API
     try {
-      await fetch(`/api/conversations/${state.currentConversationId}/log_call/`, {
+      await fetch(`/api/conversations/${convId}/log_call/`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -4695,6 +4894,7 @@ async function startWebRTCCall(callType) {
   }
 
   state.currentCallType = callType;
+  state.activeCallConvId = state.currentConversationId;
   state.peerMicMuted = false;
   state.peerCamOff = false;
   state.isSwappedVideo = false;
@@ -4718,14 +4918,18 @@ async function startWebRTCCall(callType) {
     const stream = await acquireMediaStream(isVideo, state.currentUser);
     state.localStream = stream;
     const localVideo = document.getElementById('localVideo');
-    if (localVideo) localVideo.srcObject = stream;
+    if (localVideo) {
+      localVideo.srcObject = stream;
+      localVideo.play().catch(() => {});
+    }
 
-    // Gửi yêu cầu gọi qua WebSocket tới peer
+    // Gửi yêu cầu gọi qua WebSocket tới peer kèm cờ hỗ trợ WebRTC
     state.chatSocket.send(JSON.stringify({
       type: 'webrtc_signal',
       action: 'call_request',
-      conversation_id: state.currentConversationId,
+      conversation_id: state.activeCallConvId,
       call_type: callType,
+      supports_webrtc: (typeof RTCPeerConnection !== 'undefined'),
       sender_id: state.currentUser?.id,
       sender_name: state.currentUser?.display_name || "Bạn bè VKU NetChat",
       sender_avatar: state.currentUser?.avatar_url || ""
@@ -4733,13 +4937,14 @@ async function startWebRTCCall(callType) {
     playIncomingRingtone();
   } catch (err) {
     console.error("Lỗi khởi tạo cuộc gọi:", err);
-    showToast("Không thể truy cập Microphone hoặc Camera! Vui lòng kiểm tra quyền trình duyệt.");
+    showToast("Không thể truy cập Microphone hoặc Camera! Vui lòng kiểm tra thiết bị.");
     endWebRTCCall(false);
   }
 }
 
 function handleIncomingCallSignal(signal) {
   state.pendingIncomingSignal = signal;
+  state.activeCallConvId = signal.conversation_id || state.currentConversationId;
   const modal = document.getElementById('incomingCallModal');
   const callerName = document.getElementById('incomingCallerName');
   const callerAvatar = document.getElementById('incomingCallerAvatar');
@@ -4747,7 +4952,7 @@ function handleIncomingCallSignal(signal) {
 
   if (callerName) callerName.innerText = signal.sender_name || "Bạn bè VKU NetChat";
   if (callerAvatar && signal.sender_avatar) callerAvatar.src = signal.sender_avatar;
-  if (callSub) callSub.innerText = signal.call_type === 'video' ? "Cuộc gọi video WebRTC P2P đến..." : "Cuộc gọi thoại WebRTC P2P đến...";
+  if (callSub) callSub.innerText = signal.call_type === 'video' ? "Cuộc gọi video đến..." : "Cuộc gọi thoại đến...";
 
   if (modal) modal.style.display = 'flex';
   playIncomingRingtone();
@@ -4763,6 +4968,7 @@ async function acceptIncomingCall() {
 
   const isVideo = signal.call_type === 'video';
   state.currentCallType = signal.call_type;
+  state.activeCallConvId = signal.conversation_id || state.currentConversationId;
   state.peerMicMuted = false;
   state.peerCamOff = false;
   state.isSwappedVideo = false;
@@ -4773,27 +4979,40 @@ async function acceptIncomingCall() {
   const typeBadge = document.getElementById('callTypeBadge');
   const localPip = document.getElementById('localVideoPip');
 
-  if (typeBadge) typeBadge.innerText = isVideo ? "Cuộc gọi video P2P" : "Cuộc gọi thoại P2P";
+  if (typeBadge) typeBadge.innerText = isVideo ? "Cuộc gọi video" : "Cuộc gọi thoại";
   if (localPip) localPip.style.display = isVideo ? 'block' : 'none';
   if (callModal) callModal.style.display = 'flex';
 
   const callerName = signal.sender_name || "Đối phương";
   const callerAvatar = signal.sender_avatar || "https://ui-avatars.com/api/?name=User&background=0068ff&color=ffffff";
-  updateCallStageUI(callerName, callerAvatar, "Đang kết nối P2P...", false);
+  updateCallStageUI(callerName, callerAvatar, "Đang kết nối...", false);
 
   try {
     const stream = await acquireMediaStream(isVideo, state.currentUser);
     state.localStream = stream;
     const localVideo = document.getElementById('localVideo');
-    if (localVideo) localVideo.srcObject = stream;
+    if (localVideo) {
+      localVideo.srcObject = stream;
+      localVideo.play().catch(() => {});
+    }
 
-    // Gửi tín hiệu chấp nhận cuộc gọi
-    const activeConvId = state.currentConversationId || state.pendingIncomingSignal?.conversation_id;
+    const myHasWebRTC = (typeof RTCPeerConnection !== 'undefined');
+    const peerHasWebRTC = (signal.supports_webrtc !== false);
+    const useWebRTC = myHasWebRTC && peerHasWebRTC;
+
+    // Gửi tín hiệu chấp nhận cuộc gọi về ĐÚNG hội thoại của cuộc gọi
+    const activeConvId = getActiveCallConvId();
     state.chatSocket.send(JSON.stringify({
       type: 'webrtc_signal',
       action: 'call_accept',
-      conversation_id: activeConvId
+      conversation_id: activeConvId,
+      supports_webrtc: useWebRTC
     }));
+
+    if (!useWebRTC) {
+      // Linux PyWebView WebKit2GTK không có RTCPeerConnection -> bật truyền thoại/video real-time qua Socket TCP
+      startSocketCallMediaRelay(isVideo);
+    }
 
     startCallTimer();
   } catch (err) {
@@ -4811,7 +5030,7 @@ function declineIncomingCall() {
   const signal = state.pendingIncomingSignal;
   const callType = signal?.call_type || state.currentCallType || 'voice';
   const callerId = signal?.sender_id || state.callInitiatorId;
-  const activeConvId = state.currentConversationId || signal?.conversation_id;
+  const activeConvId = getActiveCallConvId();
 
   if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
     state.chatSocket.send(JSON.stringify({
@@ -4825,9 +5044,11 @@ function declineIncomingCall() {
   logCallRecord(callType, 'rejected', 0, callerId);
 
   state.pendingIncomingSignal = null;
+  state.activeCallConvId = null;
 }
 
 function createPeerConnection() {
+  if (typeof RTCPeerConnection === 'undefined') return null;
   if (state.peerConnection) return state.peerConnection;
 
   const pc = new RTCPeerConnection(state.rtcConfig);
@@ -4880,7 +5101,7 @@ function createPeerConnection() {
 
   pc.onicecandidate = (event) => {
     if (event.candidate && state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
-      const activeConvId = state.currentConversationId || state.pendingIncomingSignal?.conversation_id;
+      const activeConvId = getActiveCallConvId();
       state.chatSocket.send(JSON.stringify({
         type: 'webrtc_signal',
         action: 'ice_candidate',
@@ -4935,31 +5156,50 @@ async function flushIceCandidatesQueue() {
 async function handleWebRTCSignalMessage(data) {
   const action = data.action;
 
+  if (action === 'media_audio') {
+    handleIncomingRelayAudio(data);
+    return;
+  } else if (action === 'media_video') {
+    handleIncomingRelayVideo(data);
+    return;
+  }
+
   if (action === 'call_request') {
     handleIncomingCallSignal(data);
   } else if (action === 'call_accept') {
     state.callConnected = true;
+    if (data.conversation_id) state.activeCallConvId = data.conversation_id;
     stopIncomingRingtone();
     const stageStatus = document.getElementById('callStageStatusText');
-    if (stageStatus) stageStatus.innerText = "Đối phương đã nhận lời, đang thiết lập kênh P2P...";
+    const activeConvId = getActiveCallConvId();
+    const useWebRTC = (typeof RTCPeerConnection !== 'undefined') && (data.supports_webrtc !== false);
 
-    const activeConvId = state.currentConversationId || data.conversation_id;
-    const pc = createPeerConnection();
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    state.chatSocket.send(JSON.stringify({
-      type: 'webrtc_signal',
-      action: 'offer',
-      conversation_id: activeConvId,
-      sdp: pc.localDescription
-    }));
+    if (useWebRTC) {
+      if (stageStatus) stageStatus.innerText = "Đối phương đã nhận lời, đang thiết lập kênh P2P...";
+      const pc = createPeerConnection();
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      state.chatSocket.send(JSON.stringify({
+        type: 'webrtc_signal',
+        action: 'offer',
+        conversation_id: activeConvId,
+        sdp: pc.localDescription
+      }));
+    } else {
+      startSocketCallMediaRelay(state.currentCallType === 'video');
+    }
     startCallTimer();
   } else if (action === 'call_reject') {
     stopIncomingRingtone();
     showToast("Đối phương đã từ chối cuộc gọi.");
     endWebRTCCall(false);
   } else if (action === 'offer') {
-    const activeConvId = state.currentConversationId || data.conversation_id;
+    if (typeof RTCPeerConnection === 'undefined') {
+      startSocketCallMediaRelay(state.currentCallType === 'video');
+      return;
+    }
+    const activeConvId = data.conversation_id || getActiveCallConvId();
+    state.activeCallConvId = activeConvId;
     const pc = createPeerConnection();
     await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
     await flushIceCandidatesQueue();
@@ -4989,15 +5229,21 @@ async function handleWebRTCSignalMessage(data) {
   } else if (action === 'peer_cam_toggle') {
     state.peerCamOff = data.is_cam_off;
     const remoteVideo = document.getElementById('remoteVideo');
+    const relayImg = document.getElementById('remoteRelayVideo');
     const avatarStage = document.getElementById('callAvatarStage');
     const stageStatus = document.getElementById('callStageStatusText');
 
     if (state.peerCamOff) {
       if (remoteVideo) remoteVideo.style.display = 'none';
+      if (relayImg) relayImg.style.display = 'none';
       if (avatarStage) avatarStage.style.display = 'flex';
       if (stageStatus) stageStatus.innerText = "Đối phương đã tắt camera";
     } else {
-      if (remoteVideo) remoteVideo.style.display = 'block';
+      if (state.callRelayActive && relayImg) {
+        relayImg.style.display = 'block';
+      } else if (remoteVideo) {
+        remoteVideo.style.display = 'block';
+      }
       if (avatarStage) avatarStage.style.display = 'none';
     }
     showToast(`Đối phương đã ${state.peerCamOff ? 'tắt' : 'bật'} camera.`);
@@ -5085,7 +5331,7 @@ function toggleCallMic() {
 
   // 4. Notify peer through WebSocket signaling
   if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
-    const activeConvId = state.currentConversationId || state.pendingIncomingSignal?.conversation_id;
+    const activeConvId = getActiveCallConvId();
     state.chatSocket.send(JSON.stringify({
       type: 'webrtc_signal',
       action: 'peer_mic_toggle',
@@ -5183,7 +5429,7 @@ async function toggleCallCam() {
 
   // 4. Notify peer through WebSocket signaling
   if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
-    const activeConvId = state.currentConversationId || state.pendingIncomingSignal?.conversation_id;
+    const activeConvId = getActiveCallConvId();
     state.chatSocket.send(JSON.stringify({
       type: 'webrtc_signal',
       action: 'peer_cam_toggle',
@@ -5234,6 +5480,7 @@ function toggleFullscreenCall() {
 
 function endWebRTCCall(sendSignal = true) {
   stopIncomingRingtone();
+  stopSocketCallMediaRelay();
   clearInterval(state.callTimerInterval);
   state.callTimerInterval = null;
 
@@ -5250,7 +5497,7 @@ function endWebRTCCall(sendSignal = true) {
   const callStatus = state.callConnected ? 'completed' : 'missed';
 
   if (sendSignal) {
-    const activeConvId = state.currentConversationId || state.pendingIncomingSignal?.conversation_id;
+    const activeConvId = getActiveCallConvId();
     if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
       state.chatSocket.send(JSON.stringify({
         type: 'webrtc_signal',
@@ -5269,6 +5516,8 @@ function endWebRTCCall(sendSignal = true) {
 
   state.callStartTime = null;
   state.callConnected = false;
+  state.activeCallConvId = null;
+  state.pendingIncomingSignal = null;
 
   if (state.peerConnection) {
     state.peerConnection.close();

@@ -183,13 +183,14 @@
       const ipInput = document.getElementById('authServerIp');
       const portInput = document.getElementById('authServerPort');
       if (ipInput) {
-        const savedIp = localStorage.getItem('vku_server_ip') || localStorage.getItem('zalo_server_ip') || '127.0.0.1';
+        const cliHost = (window.DEFAULT_SERVER_HOST && window.DEFAULT_SERVER_HOST !== '127.0.0.1') ? window.DEFAULT_SERVER_HOST : '';
+        const savedIp = cliHost || localStorage.getItem('vku_server_ip') || localStorage.getItem('zalo_server_ip') || '127.0.0.1';
         ipInput.value = savedIp;
       }
       if (portInput) {
         const savedPort = localStorage.getItem('vku_server_port') || localStorage.getItem('zalo_server_port');
         // Luôn giữ cổng mặc định là 5555 của Server TCP LTM, loại trừ port 48000 của Webview hoặc 8000 cũ
-        portInput.value = (savedPort && savedPort !== '48000' && savedPort !== '8000') ? savedPort : '5555';
+        portInput.value = (savedPort && savedPort !== '48000' && savedPort !== '8000') ? savedPort : (window.DEFAULT_SERVER_PORT || '5555');
       }
 
       // Hỗ trợ phím Enter để gửi Form

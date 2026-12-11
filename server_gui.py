@@ -83,21 +83,19 @@ class ServerBridge(QObject):
     sig_log = pyqtSignal(str, str, str)     # timestamp, tag, message
     sig_clients = pyqtSignal(list)          # list of client info dicts
     sig_status = pyqtSignal(bool)           # is_running
-    sig_web_status = pyqtSignal(bool)       # is_web_running
     sig_chat = pyqtSignal(dict)             # chat_info for live violation monitoring
 
 
 class ServerMainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("VKU NetChat Server - Bảng Quản Trị Máy Chủ TCP & Web (Lập Trình Mạng)")
+        self.setWindowTitle("VKU NetChat Server - Bảng Quản Trị Máy Chủ TCP (Lập Trình Mạng)")
         self.resize(1240, 780)
         self.setMinimumSize(1000, 650)
 
         self.bridge = ServerBridge()
         self.server: ChatServer | None = None
         self.server_thread: threading.Thread | None = None
-        self.daphne_proc: subprocess.Popen | None = None
         self.start_time: float | None = None
 
         # Lưu lịch sử chat để lọc và giám sát vi phạm
@@ -107,7 +105,6 @@ class ServerMainWindow(QMainWindow):
         self.bridge.sig_log.connect(self.on_receive_log)
         self.bridge.sig_clients.connect(self.on_receive_clients)
         self.bridge.sig_status.connect(self.on_status_changed)
-        self.bridge.sig_web_status.connect(self.on_web_status_changed)
         self.bridge.sig_chat.connect(self.on_receive_chat_message)
 
         # Timer cập nhật Uptime & Đồng bộ Client online liên tục
@@ -121,7 +118,7 @@ class ServerMainWindow(QMainWindow):
         # Log khởi động ban đầu
         self.add_log_entry("SYSTEM", "Giao diện Quản trị Máy chủ VKU NetChat đã sẵn sàng.")
         self.add_log_entry("NETWORK", f"Địa chỉ IP LAN của máy chủ: {self.lan_ip}")
-        self.add_log_entry("GUIDE", f"👉 Máy bạn bè kết nối qua link: http://{self.lan_ip}:8000")
+        self.add_log_entry("GUIDE", f"👉 Máy bạn bè kết nối TCP Socket tại: {self.lan_ip}:5555 (chạy: python3 client_desktop.py)")
         self.add_log_entry("DB", f"Cơ sở dữ liệu đang liên kết: {DB_ENGINE} ({DB_NAME})")
 
         # Tự động khởi động máy chủ TCP khi mở GUI
@@ -277,13 +274,6 @@ class ServerMainWindow(QMainWindow):
         btn_open_client2.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_open_client2.clicked.connect(lambda: self.launch_desktop_client("2"))
         layout.addWidget(btn_open_client2)
-
-        # Nút Mở Client PyQt6
-        btn_open_pyqt = QPushButton("📱 Client PyQt6")
-        btn_open_pyqt.setObjectName("btnSecondary")
-        btn_open_pyqt.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_open_pyqt.clicked.connect(self.launch_pyqt_client)
-        layout.addWidget(btn_open_pyqt)
 
         return card
 
@@ -542,21 +532,6 @@ class ServerMainWindow(QMainWindow):
             self.lbl_footer_status.setText("● Server đã dừng")
             self.lbl_footer_status.setStyleSheet("color: #64748b; font-size: 12px;")
 
-    def on_web_status_changed(self, is_running: bool):
-        """Cập nhật giao diện khi trạng thái Web Server thay đổi."""
-        if is_running:
-            self.card_web.lbl_val.setText("HOẠT ĐỘNG 🟢")
-            self.card_web.lbl_val.setStyleSheet("font-size: 15px; font-weight: 800; color: #15803d; background: transparent; border: none;")
-            self.card_web.setStyleSheet("""
-                QFrame#metricCard { background-color: #f0fdf4; border: 1px solid #86efac; border-radius: 10px; }
-            """)
-        else:
-            self.card_web.lbl_val.setText("ĐÃ DỪNG ⚪")
-            self.card_web.lbl_val.setStyleSheet("font-size: 15px; font-weight: 800; color: #475569; background: transparent; border: none;")
-            self.card_web.setStyleSheet("""
-                QFrame#metricCard { background-color: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 10px; }
-            """)
-
     def on_receive_clients(self, clients: list):
         """Cập nhật bảng danh sách client và thẻ thống kê (tránh xóa lựa chọn nếu không thay đổi)."""
         self.card_clients_count.lbl_val.setText(str(len(clients)))
@@ -644,10 +619,10 @@ class ServerMainWindow(QMainWindow):
         self.add_log_entry("ADMIN", f"Phát thông báo: {msg}")
 
     def launch_desktop_client(self, profile="1"):
-        """Mở nhanh 1 cửa sổ Zalo Desktop Native Window."""
+        """Mở nhanh 1 cửa sổ VKU NetChat Desktop Native Window (PyWebView)."""
         try:
             subprocess.Popen([sys.executable, "client_desktop.py", profile])
-            self.add_log_entry("CLIENT", f"Đã khởi chạy Zalo Desktop Client (Profile {profile}).")
+            self.add_log_entry("CLIENT", f"Đã khởi chạy VKU NetChat Desktop Client (Profile {profile}).")
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", f"Không thể mở Client: {e}")
 
@@ -1144,7 +1119,7 @@ class ServerMainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("Zalo Server Dashboard")
+    app.setApplicationName("VKU NetChat Server Dashboard")
     window = ServerMainWindow()
     window.show()
     sys.exit(app.exec())
