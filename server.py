@@ -79,6 +79,7 @@ class ChatServer:
         self.clients_info: dict[str, dict] = {}  # {nickname: {"ip": str, "port": int, "joined_at": str}}
         self.file_transfers: dict[str, dict] = {}  # Quản lý truyền file lớn phân mảnh 64KB {transfer_id: data}
         self._conv_members_cache: dict[int, tuple[float, list[str]]] = {}  # Cache thành viên hội thoại cho luồng audio/video real-time
+        self._media_log_ts: dict[tuple[str, str], float] = {}  # Chống spam log CALL_VIDEO (tối đa 1 dòng / 8 giây / loại)
         self.lock = threading.Lock()
 
         # Callbacks cho GUI (nếu có)
@@ -2770,12 +2771,25 @@ class ChatServer:
                         except Exception:
                             pass
 
+                    if action == "call_diag":
+                        self._log("CALL_DIAG", f"'{nickname}': {packet.get('info', '')}")
+                        continue
+
                     # Chuyển tiếp gói tin tín hiệu / luồng âm thanh-video cho các bên liên quan
                     for s in target_sockets:
                         protocol.send_packet(s, packet)
 
-                    if not is_media_frame:
-                        self._log("WEBRTC", f"'{nickname}' -> {action} tới {len(target_sockets)} peer(s)")
+                    if action == "media_video":
+                        kind = "SCREEN" if packet.get("is_screen") else "CAM"
+                        now_m = time.time()
+                        last_m = self._media_log_ts.get((nickname, kind), 0.0)
+                        if now_m - last_m >= 8.0:
+                            self._media_log_ts[(nickname, kind)] = now_m
+                            f_kb = len(str(packet.get("frame", ""))) / 1024.0
+                            self._log("CALL_VIDEO", f"'{nickname}' gửi khung {kind} ({f_kb:.1f} KB) -> chuyển tiếp tới {len(target_sockets)} máy")
+                    elif not is_media_frame:
+                        extra = f" (is_cam_off={packet.get('is_cam_off')})" if action == "peer_cam_toggle" else ""
+                        self._log("WEBRTC", f"'{nickname}' -> {action}{extra} tới {len(target_sockets)} peer(s)")
 
                 # 2. Khung báo hiệu cuộc gọi cũ (CALL_REQ)
                 elif p_type == protocol.MSG_TYPE_CALL_REQ:

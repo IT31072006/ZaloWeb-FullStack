@@ -2111,6 +2111,15 @@ def _attach_gtk_webview_permissions(window):
 
             bv = BrowserView.instances.get(window.uid)
             if bv and getattr(bv, "webview", None):
+                try:
+                    settings = bv.webview.get_settings()
+                    for prop in ("enable-media-stream", "enable-mediasource", "enable-webaudio"):
+                        try:
+                            settings.set_property(prop, True)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
                 if not getattr(bv.webview, "_vku_perm_hooked", False):
                     def _on_permission_request(wv, request):
                         try:
