@@ -4942,12 +4942,20 @@ async function startWebRTCCall(callType) {
 
   state.currentCallType = callType;
   state.activeCallConvId = state.currentConversationId;
+  const isVideo = callType === 'video';
   state.peerMicMuted = false;
   state.peerCamOff = false;
+  state.isCamOff = !isVideo;
   state.isSwappedVideo = false;
   state.callConnected = false;
   state.callInitiatorId = state.currentUser?.id;
-  const isVideo = callType === 'video';
+
+  const camBtnInit = document.getElementById('btnToggleCam');
+  const camOnInit = document.getElementById('camIconOn');
+  const camOffInit = document.getElementById('camIconOff');
+  if (camBtnInit) camBtnInit.classList.toggle('off', state.isCamOff);
+  if (camOnInit) camOnInit.style.display = state.isCamOff ? 'none' : 'block';
+  if (camOffInit) camOffInit.style.display = state.isCamOff ? 'block' : 'none';
 
   const modal = document.getElementById('activeCallModal');
   const typeBadge = document.getElementById('callTypeBadge');
@@ -5034,9 +5042,17 @@ async function acceptIncomingCall() {
   state.activeCallConvId = signal.conversation_id || state.currentConversationId;
   state.peerMicMuted = false;
   state.peerCamOff = false;
+  state.isCamOff = !isVideo;
   state.isSwappedVideo = false;
   state.callConnected = true;
   state.callInitiatorId = signal.sender_id;
+
+  const camBtnAcc = document.getElementById('btnToggleCam');
+  const camOnAcc = document.getElementById('camIconOn');
+  const camOffAcc = document.getElementById('camIconOff');
+  if (camBtnAcc) camBtnAcc.classList.toggle('off', state.isCamOff);
+  if (camOnAcc) camOnAcc.style.display = state.isCamOff ? 'none' : 'block';
+  if (camOffAcc) camOffAcc.style.display = state.isCamOff ? 'block' : 'none';
 
   const callModal = document.getElementById('activeCallModal');
   const typeBadge = document.getElementById('callTypeBadge');
@@ -5487,8 +5503,28 @@ async function toggleCallCam() {
       }
     }
 
+    const localPipOn = document.getElementById('localVideoPip');
     const localVideo = document.getElementById('localVideo');
-    if (localVideo) localVideo.srcObject = state.localStream;
+    if (localPipOn) localPipOn.style.display = 'block';
+    if (localVideo) {
+      localVideo.muted = true;
+      localVideo.volume = 0;
+      localVideo.style.display = 'block';
+      const vTracks = state.localStream ? state.localStream.getVideoTracks() : [];
+      localVideo.srcObject = vTracks.length > 0 ? new MediaStream(vTracks) : null;
+      localVideo.play().catch(() => {});
+    }
+
+    // Nếu đang gọi qua Socket TCP Relay (hoặc bắt đầu từ cuộc gọi thoại) -> đảm bảo bật vòng lặp gửi khung video ngay
+    const pcConnectedCam = state.peerConnection &&
+      (state.peerConnection.iceConnectionState === 'connected' || state.peerConnection.iceConnectionState === 'completed');
+    if (state.callRelayActive || !pcConnectedCam) {
+      if (!state.callRelayActive) {
+        startSocketCallMediaRelay(true);
+      } else {
+        startSocketVideoRelayLoop();
+      }
+    }
   } else {
     // Tắt camera: disable all video tracks
     if (state.localStream) {
@@ -5751,11 +5787,12 @@ async function toggleScreenShare() {
     showToast("Đã dừng chia sẻ màn hình.");
   } else {
     // Start screen sharing:
-    // Trên Linux PyWebView (không có RTCPeerConnection), WebKit2GTK hay chặn getDisplayMedia -> đi thẳng Native Python Portal luôn.
-    // Trên Windows/Chrome/Edge (có RTCPeerConnection), thử getDisplayMedia trước, nếu bị chặn thì fallback sang Native Python (PIL).
+    // Trong ứng dụng Desktop PyWebView (Windows dùng PIL.ImageGrab, Ubuntu Wayland dùng XDG Portal + PipeWire),
+    // ưu tiên gọi Native Python Screen Capture (/api/screen/start/) để tránh lỗi màn hình đen của WebView2 / WebKit2GTK.
+    // Trên trình duyệt thường (Chrome/Edge), dùng getDisplayMedia.
     let startedWithBrowser = false;
-    const isLinuxPyWebView = (typeof RTCPeerConnection === 'undefined');
-    if (!isLinuxPyWebView && navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
+    const preferNativeDesktop = (typeof window.pywebview !== 'undefined') || (typeof RTCPeerConnection === 'undefined');
+    if (!preferNativeDesktop && navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
       try {
         const screenStream = await navigator.mediaDevices.getDisplayMedia({
           video: true,

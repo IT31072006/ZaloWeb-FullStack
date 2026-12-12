@@ -56,16 +56,20 @@ class NativeScreenCapturer:
 
     def start(self) -> tuple[bool, str]:
         self.stop()
-        # 1. Thử PIL.ImageGrab (chạy cực nhanh trên Windows, macOS và Linux X11)
-        try:
-            from PIL import ImageGrab
-            im = ImageGrab.grab()
-            if im and im.size[0] > 0:
-                self.mode = "pil"
-                self.active = True
-                return True, "PIL"
-        except Exception:
-            pass
+        # 1. Thử PIL.ImageGrab (chạy cực nhanh trên Windows, macOS và Linux X11 — BỎ QUA trên Wayland vì XWayland hay trả ảnh đen)
+        is_wayland = sys.platform.startswith("linux") and (
+            os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
+        )
+        if not is_wayland:
+            try:
+                from PIL import ImageGrab
+                im = ImageGrab.grab()
+                if im and im.size[0] > 0:
+                    self.mode = "pil"
+                    self.active = True
+                    return True, "PIL"
+            except Exception:
+                pass
 
         # 2. Trên Ubuntu Wayland: dùng XDG Desktop Portal ScreenCast + GStreamer pipewiresrc
         if sys.platform.startswith("linux") and shutil.which("gst-launch-1.0"):
@@ -185,13 +189,15 @@ class NativeScreenCapturer:
 
             cmd = [
                 "gst-launch-1.0", "-q",
-                "pipewiresrc", f"fd={pw_fd}", f"path={node_id}", "do-timestamp=true", "keepalive-time=1000",
+                "pipewiresrc", f"fd={pw_fd}", f"path={node_id}", "do-timestamp=true", "always-copy=true", "keepalive-time=1000",
+                "!", "video/x-raw",
                 "!", "videoconvert",
                 "!", "videoscale",
                 "!", "video/x-raw,format=I420,width=640,height=360",
                 "!", "jpegenc", "quality=58",
                 "!", "fdsink", "fd=1",
             ]
+            print(f"[ScreenCast] Khởi chạy PipeWire GStreamer (node={node_id}, fd={pw_fd})...")
             self.gst_proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -199,6 +205,7 @@ class NativeScreenCapturer:
                 pass_fds=(pw_fd,),
             )
             threading.Thread(target=self._read_jpeg_stream, daemon=True).start()
+            threading.Thread(target=self._read_gst_stderr, daemon=True).start()
             return True, "OK"
         except Exception as e:
             return False, f"Lỗi Wayland ScreenCast: {e}"
@@ -209,6 +216,18 @@ class NativeScreenCapturer:
                 except Exception:
                     pass
 
+    def _read_gst_stderr(self):
+        proc = self.gst_proc
+        if not proc or not proc.stderr:
+            return
+        try:
+            for line in proc.stderr:
+                txt = line.decode("utf-8", errors="ignore").strip()
+                if txt:
+                    print(f"[ScreenCast GStreamer]: {txt}")
+        except Exception:
+            pass
+
     def _read_jpeg_stream(self):
         """Đọc liên tục các khung JPEG (FF D8 ... FF D9) từ stdout của gst-launch-1.0."""
         buf = bytearray()
@@ -216,6 +235,7 @@ class NativeScreenCapturer:
         if not proc or not proc.stdout:
             return
         last_update = 0.0
+        got_first = False
         while self.active and proc.poll() is None:
             chunk = proc.stdout.read(32768)
             if not chunk:
@@ -234,19 +254,15 @@ class NativeScreenCapturer:
                     break
                 jpg_bytes = bytes(buf[start : end + 2])
                 del buf[: end + 2]
+                if not got_first:
+                    got_first = True
+                    print(f"[ScreenCast] Đã thu được khung hình đầu tiên ({len(jpg_bytes)} bytes).")
                 now = time.time()
                 if now - last_update >= 0.12:
                     last_update = now
                     b64 = base64.b64encode(jpg_bytes).decode("ascii")
                     with self.lock:
                         self.latest_frame = f"data:image/jpeg;base64,{b64}"
-        if proc.stderr:
-            try:
-                err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                if err_txt and self.active:
-                    print(f"[ScreenCast GStreamer stderr]: {err_txt}")
-            except Exception:
-                pass
 
     def get_frame(self) -> str | None:
         if not self.active:
