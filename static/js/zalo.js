@@ -1382,8 +1382,7 @@ function buildMessageRowElement(msg) {
     }
     if (!lat) lat = 15.9753;
     if (!lng) lng = 108.2524;
-    const osmBbox = `${(parseFloat(lng) - 0.008).toFixed(4)}%2C${(parseFloat(lat) - 0.006).toFixed(4)}%2C${(parseFloat(lng) + 0.008).toFixed(4)}%2C${(parseFloat(lat) + 0.006).toFixed(4)}`;
-    const osmIframeUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${osmBbox}&layer=mapnik&marker=${lat}%2C${lng}`;
+    const mapPreviewUrl = `/api/map_preview/?lat=${parseFloat(lat).toFixed(6)}&lng=${parseFloat(lng).toFixed(6)}&z=16&w=340&h=160`;
     const gmapsUrl = `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
     const gmapsDirUrl = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`;
     const coordsStr = `${parseFloat(lat).toFixed(6)}, ${parseFloat(lng).toFixed(6)}`;
@@ -1401,9 +1400,10 @@ function buildMessageRowElement(msg) {
             </div>
           </div>
         </div>
-        <div style="height:150px; position:relative; background:#e5e3df;">
-          <iframe style="width:100%; height:100%; border:none; pointer-events:auto;" src="${osmIframeUrl}"></iframe>
-        </div>
+        <a href="${gmapsUrl}" target="_blank" rel="noopener noreferrer" style="display:block; height:155px; position:relative; background:#e5ecf6; overflow:hidden;" title="Nhấn để mở Google Maps">
+          <img src="${mapPreviewUrl}" alt="${escapeHtml(locAddress)}" loading="lazy" style="width:100%; height:100%; object-fit:cover; display:block;">
+          <span style="position:absolute; right:6px; bottom:6px; background:rgba(15,23,42,0.72); color:#fff; font-size:10px; padding:2px 6px; border-radius:4px;">OpenStreetMap</span>
+        </a>
         <div style="padding:8px 10px; background:#ffffff; display:flex; gap:6px; justify-content:space-between; border-top:1px solid #edf2f7;">
           <a href="${gmapsUrl}" target="_blank" rel="noopener noreferrer" style="flex:1; text-align:center; padding:5px 6px; background:#0068ff; color:#fff; text-decoration:none; border-radius:6px; font-size:11.5px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; gap:4px;">
             <span>🗺️ Google Maps</span>
@@ -2499,12 +2499,11 @@ function openLocationModal() {
 }
 
 function updateLocationPreviewMap(lat, lng) {
-  const mapIframe = document.getElementById('locationPreviewMap');
-  if (mapIframe) {
+  const mapEl = document.getElementById('locationPreviewMap');
+  if (mapEl) {
     const latF = parseFloat(lat);
     const lngF = parseFloat(lng);
-    const osmBbox = `${(lngF - 0.008).toFixed(4)}%2C${(latF - 0.006).toFixed(4)}%2C${(lngF + 0.008).toFixed(4)}%2C${(latF + 0.006).toFixed(4)}`;
-    mapIframe.src = `https://www.openstreetmap.org/export/embed.html?bbox=${osmBbox}&layer=mapnik&marker=${latF}%2C${lngF}`;
+    mapEl.src = `/api/map_preview/?lat=${latF.toFixed(6)}&lng=${lngF.toFixed(6)}&z=16&w=440&h=180`;
   }
 }
 
@@ -4781,6 +4780,76 @@ function startSocketCallMediaRelay(isVideo) {
   startSocketVideoRelayLoop();
 }
 
+function stopNativeCameraRelay() {
+  if (state.nativeCamInterval) {
+    clearInterval(state.nativeCamInterval);
+    state.nativeCamInterval = null;
+    fetch('/api/camera/stop/', { method: 'POST' }).catch(() => {});
+  }
+  const localCamPreview = document.getElementById('localCamPreviewImg');
+  if (localCamPreview) localCamPreview.remove();
+}
+
+async function startNativeCameraRelay() {
+  if (state.nativeCamInterval || state.isCamOff) return;
+  try {
+    // Giải phóng video track trình duyệt để GStreamer v4l2src mở được /dev/video0
+    if (state.localStream) {
+      state.localStream.getVideoTracks().forEach(t => {
+        try { t.stop(); } catch (e) {}
+      });
+    }
+    const localVideo = document.getElementById('localVideo');
+    if (localVideo) {
+      localVideo.srcObject = null;
+      localVideo.style.display = 'none';
+    }
+    const res = await fetch('/api/camera/start/', { method: 'POST' });
+    if (!res.ok) return;
+
+    const localPip = document.getElementById('localVideoPip');
+    if (localPip) {
+      localPip.style.display = 'block';
+      let previewImg = document.getElementById('localCamPreviewImg');
+      if (!previewImg) {
+        previewImg = document.createElement('img');
+        previewImg.id = 'localCamPreviewImg';
+        previewImg.style.cssText = 'width:100%; height:100%; object-fit:cover; display:block; background:#000;';
+        localPip.insertBefore(previewImg, localPip.firstChild);
+      }
+    }
+
+    let fetchingCam = false;
+    state.nativeCamInterval = setInterval(async () => {
+      if (!state.callRelayActive || state.isCamOff || state.nativeScreenInterval || fetchingCam) return;
+      fetchingCam = true;
+      try {
+        const fRes = await fetch('/api/camera/frame/');
+        const fData = await fRes.json();
+        if (fData && fData.frame) {
+          const pImg = document.getElementById('localCamPreviewImg');
+          if (pImg) pImg.src = fData.frame;
+          if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
+            const activeConvId = getActiveCallConvId();
+            if (activeConvId) {
+              state.chatSocket.send(JSON.stringify({
+                type: 'webrtc_signal',
+                action: 'media_video',
+                conversation_id: activeConvId,
+                frame: fData.frame,
+                is_screen: false
+              }));
+            }
+          }
+        }
+      } catch (e) {
+      } finally {
+        fetchingCam = false;
+      }
+    }, 120);
+  } catch (e) {}
+}
+
 function startSocketVideoRelayLoop() {
   if (state.callVideoInterval) return;
   const relayCanvas = document.createElement('canvas');
@@ -4788,13 +4857,15 @@ function startSocketVideoRelayLoop() {
   let camFramesSent = 0;
   let diagSent = false;
   let zeroDimTicks = 0;
+  let blackFrameTicks = 0;
+  let nativeFallbackTried = false;
   let lastDrawErr = '';
 
   state.callVideoInterval = setInterval(() => {
     if (!state.callRelayActive) return;
     if (!state.isScreenSharing && state.isCamOff) return;
     if (!state.chatSocket || state.chatSocket.readyState !== WebSocket.OPEN) return;
-    if (state.nativeScreenInterval) return; // Đang chia sẻ màn hình qua Native Python -> không gửi đè khung webcam
+    if (state.nativeScreenInterval || state.nativeCamInterval) return; // Đang dùng luồng Native Python
     const activeConvId = getActiveCallConvId();
     const localVideo = document.getElementById('localVideo');
     if (!activeConvId || !localVideo) return;
@@ -4826,14 +4897,9 @@ function startSocketVideoRelayLoop() {
           localVideo.play().catch(() => {});
         }
       }
-      if (zeroDimTicks === 22 && !diagSent) {
-        diagSent = true;
-        state.chatSocket.send(JSON.stringify({
-          type: 'webrtc_signal',
-          action: 'call_diag',
-          conversation_id: activeConvId,
-          info: `localVideo chưa sẵn sàng: rs=${localVideo.readyState}, vw=${localVideo.videoWidth}, vh=${localVideo.videoHeight}, paused=${localVideo.paused}, tracks=${state.localStream ? state.localStream.getVideoTracks().length : 0}`
-        }));
+      if (zeroDimTicks === 24 && !nativeFallbackTried && !state.isScreenSharing) {
+        nativeFallbackTried = true;
+        startNativeCameraRelay();
       }
       return;
     }
@@ -4847,25 +4913,45 @@ function startSocketVideoRelayLoop() {
         relayCanvas.height = targetH;
       }
       rCtx.drawImage(localVideo, 0, 0, targetW, targetH);
-      const frameDataUrl = relayCanvas.toDataURL('image/jpeg', state.isScreenSharing ? 0.55 : 0.45);
-      camFramesSent++;
-      if (!diagSent && camFramesSent === 3) {
-        diagSent = true;
-        let nonZero = -1;
+
+      // Kiểm tra nhanh 10 khung đầu xem canvas.drawImage có bị đọc ra khung đen toàn bộ không -> tự chuyển sang GStreamer v4l2src Native
+      if (!state.isScreenSharing && !nativeFallbackTried && camFramesSent < 10) {
         try {
           const px = rCtx.getImageData(0, 0, 64, 48).data;
-          nonZero = 0;
+          let nonZero = 0;
           for (let i = 0; i < px.length; i += 4) {
             if (px[i] > 5 || px[i + 1] > 5 || px[i + 2] > 5) nonZero++;
+          }
+          if (nonZero === 0) {
+            blackFrameTicks++;
+            if (blackFrameTicks >= 6) {
+              nativeFallbackTried = true;
+              state.chatSocket.send(JSON.stringify({
+                type: 'webrtc_signal',
+                action: 'call_diag',
+                conversation_id: activeConvId,
+                info: 'Canvas drawImage toàn màu đen -> tự chuyển sang NativeCam GStreamer v4l2src!'
+              }));
+              startNativeCameraRelay();
+              return;
+            }
+          } else {
+            blackFrameTicks = 0;
           }
         } catch (pe) {
           lastDrawErr = String(pe);
         }
+      }
+
+      const frameDataUrl = relayCanvas.toDataURL('image/jpeg', state.isScreenSharing ? 0.55 : 0.45);
+      camFramesSent++;
+      if (!diagSent && camFramesSent === 3) {
+        diagSent = true;
         state.chatSocket.send(JSON.stringify({
           type: 'webrtc_signal',
           action: 'call_diag',
           conversation_id: activeConvId,
-          info: `CAM_OK vw=${localVideo.videoWidth}x${localVideo.videoHeight}, jpeg=${frameDataUrl.length}B, nonZeroPx=${nonZero}${lastDrawErr ? ', err=' + lastDrawErr : ''}`
+          info: `CAM_OK vw=${localVideo.videoWidth}x${localVideo.videoHeight}, jpeg=${frameDataUrl.length}B${lastDrawErr ? ', err=' + lastDrawErr : ''}`
         }));
       }
       state.chatSocket.send(JSON.stringify({
@@ -4876,14 +4962,9 @@ function startSocketVideoRelayLoop() {
         is_screen: !!state.isScreenSharing
       }));
     } catch (e) {
-      if (!diagSent) {
-        diagSent = true;
-        state.chatSocket.send(JSON.stringify({
-          type: 'webrtc_signal',
-          action: 'call_diag',
-          conversation_id: activeConvId,
-          info: `DRAW_ERR: ${String(e)}`
-        }));
+      if (!nativeFallbackTried && !state.isScreenSharing) {
+        nativeFallbackTried = true;
+        startNativeCameraRelay();
       }
     }
   }, 115);
@@ -5599,7 +5680,8 @@ async function toggleCallCam() {
       }
     }
   } else {
-    // Tắt camera: disable all video tracks
+    // Tắt camera: dừng NativeCam (nếu đang chạy) & disable all video tracks
+    stopNativeCameraRelay();
     if (state.localStream) {
       state.localStream.getVideoTracks().forEach(track => {
         track.enabled = false;
@@ -5729,6 +5811,7 @@ function endWebRTCCall(sendSignal = true) {
     state.nativeScreenInterval = null;
     fetch('/api/screen/stop/', { method: 'POST' }).catch(() => {});
   }
+  stopNativeCameraRelay();
   const localScreenPreview = document.getElementById('localScreenPreviewImg');
   if (localScreenPreview) localScreenPreview.remove();
   if (state.screenStream) {

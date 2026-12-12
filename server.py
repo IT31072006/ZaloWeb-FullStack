@@ -128,7 +128,10 @@ class ChatServer:
             elif last_m.message_type == 'system':
                 last_txt = last_m.content
             else:
-                last_txt = last_m.content
+                raw_txt = last_m.content or ""
+                if raw_txt.startswith("[ENC:AES-256-GCM]"):
+                    raw_txt = protocol.decrypt_payload(raw_txt[len("[ENC:AES-256-GCM]"):])
+                last_txt = raw_txt
 
         c_title = c.get_title_for_user(user_obj)
         c_avatar = c.get_avatar_for_user(user_obj)

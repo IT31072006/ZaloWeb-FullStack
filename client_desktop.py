@@ -21,6 +21,7 @@ import html
 import http.server
 import io
 import json
+import math
 import os
 import shutil
 import socket
@@ -29,11 +30,17 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 # Gỡ biến môi trường SNAP (nếu chạy từ terminal IDE Snap) để WebKit2GTK & XDG Portal hoạt động bình thường
 for _snap_k in [k for k in list(os.environ.keys()) if k.startswith("SNAP")]:
     os.environ.pop(_snap_k, None)
+
+# Tắt DMA-BUF hardware overlay trên Linux WebKit2GTK để canvas.drawImage(localVideo) KHÔNG BAO GIỜ đọc ra khung hình đen
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
 
 from websockets.sync.server import serve as ws_serve
 
@@ -330,6 +337,199 @@ class NativeScreenCapturer:
 
 
 SCREEN_CAPTURER = NativeScreenCapturer()
+
+
+class NativeCameraCapturer:
+    """Thu trực tiếp webcam vật lý qua GStreamer v4l2src trên Ubuntu Linux khi WebKit2GTK canvas.drawImage bị đen."""
+    def __init__(self):
+        self.active = False
+        self.latest_frame: str | None = None
+        self.lock = threading.Lock()
+        self.gst_proc: subprocess.Popen | None = None
+
+    def start(self) -> tuple[bool, str]:
+        self.stop()
+        if not (sys.platform.startswith("linux") and shutil.which("gst-launch-1.0")):
+            return False, "Chỉ hỗ trợ thu camera Native qua GStreamer trên Linux."
+        try:
+            cmd = [
+                "gst-launch-1.0", "-q",
+                "v4l2src",
+                "!", "videoconvert",
+                "!", "videoscale",
+                "!", "video/x-raw,format=I420,width=320,height=240",
+                "!", "jpegenc", "quality=60",
+                "!", "fdsink", "fd=1",
+            ]
+            self.active = True
+            self.gst_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            print("[NativeCam] Khởi chạy GStreamer v4l2src dự phòng cho camera...", flush=True)
+            threading.Thread(target=self._read_jpeg_stream, daemon=True).start()
+            return True, "GStreamer v4l2src"
+        except Exception as e:
+            self.active = False
+            return False, f"Lỗi NativeCam: {e}"
+
+    def _read_jpeg_stream(self):
+        buf = bytearray()
+        proc = self.gst_proc
+        if not proc or not proc.stdout:
+            return
+        last_update = 0.0
+        got_first = False
+        while self.active and proc.poll() is None:
+            chunk = proc.stdout.read(32768)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                start = buf.find(b"\xff\xd8")
+                if start == -1:
+                    if len(buf) > 131072:
+                        buf.clear()
+                    break
+                end = buf.find(b"\xff\xd9", start + 2)
+                if end == -1:
+                    if start > 0:
+                        del buf[:start]
+                    break
+                jpg_bytes = bytes(buf[start : end + 2])
+                del buf[: end + 2]
+                if not got_first:
+                    got_first = True
+                    print(f"[NativeCam] Đã thu được khung camera đầu tiên ({len(jpg_bytes)} bytes).", flush=True)
+                now = time.time()
+                if now - last_update >= 0.11:
+                    last_update = now
+                    b64 = base64.b64encode(jpg_bytes).decode("ascii")
+                    with self.lock:
+                        self.latest_frame = f"data:image/jpeg;base64,{b64}"
+
+    def get_frame(self) -> str | None:
+        if not self.active:
+            return None
+        with self.lock:
+            return self.latest_frame
+
+    def stop(self):
+        self.active = False
+        with self.lock:
+            self.latest_frame = None
+        if self.gst_proc:
+            try:
+                self.gst_proc.terminate()
+                self.gst_proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    self.gst_proc.kill()
+                except Exception:
+                    pass
+            self.gst_proc = None
+
+
+CAMERA_CAPTURER = NativeCameraCapturer()
+
+# Bộ nhớ đệm ảnh bản đồ tĩnh mini-map (chống trắng bản đồ trong PyWebView)
+MAP_PREVIEW_CACHE: dict[tuple[float, float, int, int, int], bytes] = {}
+MAP_PREVIEW_LOCK = threading.Lock()
+
+
+def _fetch_map_tile(z: int, x: int, y: int) -> bytes | None:
+    urls = [
+        f"https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+        f"https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
+    ]
+    headers = {"User-Agent": "VKU-NetChat-Desktop/1.0 (https://vku.udn.vn)"}
+    for u in urls:
+        try:
+            req = urllib.request.Request(u, headers=headers)
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                if resp.status == 200:
+                    data = resp.read()
+                    if data.startswith(b"\x89PNG"):
+                        return data
+        except Exception:
+            continue
+    return None
+
+
+def render_map_preview_png(lat: float, lng: float, zoom: int = 16, width: int = 340, height: int = 180) -> bytes:
+    """Ghép ảnh bản đồ OpenStreetMap/Carto chính xác theo tọa độ (lat, lng) kèm ghim đỏ ở tâm."""
+    lat = max(-85.0, min(85.0, float(lat)))
+    lng = max(-180.0, min(180.0, float(lng)))
+    zoom = max(3, min(18, int(zoom)))
+    cache_key = (round(lat, 5), round(lng, 5), zoom, width, height)
+    with MAP_PREVIEW_LOCK:
+        cached = MAP_PREVIEW_CACHE.get(cache_key)
+    if cached:
+        return cached
+
+    from PIL import Image, ImageDraw
+
+    n = 2 ** zoom
+    fx = (lng + 180.0) / 360.0 * n
+    lat_rad = math.radians(lat)
+    fy = (1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n
+    cx_tile = int(math.floor(fx))
+    cy_tile = int(math.floor(fy))
+    px_in_tile = (fx - cx_tile) * 256.0
+    py_in_tile = (fy - cy_tile) * 256.0
+
+    grid_coords = [(cx_tile + dx, cy_tile + dy, dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
+    canvas = Image.new("RGB", (768, 768), (229, 236, 246))
+    got_any_tile = False
+
+    def _job(item):
+        tx, ty, dx, dy = item
+        if ty < 0 or ty >= n:
+            return (dx, dy, None)
+        tx_wrap = tx % n
+        return (dx, dy, _fetch_map_tile(zoom, tx_wrap, ty))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for dx, dy, raw_png in pool.map(_job, grid_coords):
+            if raw_png:
+                try:
+                    t_im = Image.open(io.BytesIO(raw_png)).convert("RGB")
+                    canvas.paste(t_im, ((dx + 1) * 256, (dy + 1) * 256))
+                    got_any_tile = True
+                except Exception:
+                    pass
+
+    center_x = 256.0 + px_in_tile
+    center_y = 256.0 + py_in_tile
+    left = int(round(center_x - width / 2.0))
+    top = int(round(center_y - height / 2.0))
+    cropped = canvas.crop((left, top, left + width, top + height))
+
+    draw = ImageDraw.Draw(cropped)
+    if not got_any_tile:
+        # Lưới bản đồ dự phòng khi mất mạng Internet
+        for gx in range(0, width, 32):
+            draw.line([(gx, 0), (gx, height)], fill=(208, 220, 235), width=1)
+        for gy in range(0, height, 32):
+            draw.line([(0, gy), (width, gy)], fill=(208, 220, 235), width=1)
+
+    # Vẽ ghim đỏ vị trí chính xác ở tâm ảnh
+    mx, my = width // 2, height // 2
+    draw.ellipse((mx - 10, my - 3, mx + 10, my + 5), fill=(40, 40, 40))
+    draw.polygon([(mx, my + 1), (mx - 10, my - 15), (mx + 10, my - 15)], fill=(220, 38, 38))
+    draw.ellipse((mx - 11, my - 29, mx + 11, my - 7), fill=(239, 68, 68), outline=(255, 255, 255), width=2)
+    draw.ellipse((mx - 4, my - 22, mx + 4, my - 14), fill=(255, 255, 255))
+
+    bio = io.BytesIO()
+    cropped.save(bio, format="PNG", optimize=True)
+    png_bytes = bio.getvalue()
+    if got_any_tile:
+        with MAP_PREVIEW_LOCK:
+            if len(MAP_PREVIEW_CACHE) > 64:
+                MAP_PREVIEW_CACHE.clear()
+            MAP_PREVIEW_CACHE[cache_key] = png_bytes
+    return png_bytes
 
 
 def is_port_open(host="127.0.0.1", port=5555, timeout=1.0):
@@ -1211,6 +1411,31 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"active": SCREEN_CAPTURER.active, "frame": frame})
             return
 
+        # 13. API Lấy khung hình Camera Native dự phòng (GStreamer v4l2src)
+        elif path == "/api/camera/frame/":
+            frame = CAMERA_CAPTURER.get_frame()
+            self.send_json({"active": CAMERA_CAPTURER.active, "frame": frame})
+            return
+
+        # 14. API Xuất ảnh bản đồ mini-map từ OpenStreetMap/Carto (không phụ thuộc iframe ngoài)
+        elif path == "/api/map_preview/":
+            try:
+                lat = float(query.get("lat", ["15.9753"])[0])
+                lng = float(query.get("lng", ["108.2524"])[0])
+                z = int(query.get("z", ["16"])[0])
+                w = min(640, max(200, int(query.get("w", ["340"])[0])))
+                h = min(400, max(120, int(query.get("h", ["180"])[0])))
+                png_bytes = render_map_preview_png(lat, lng, zoom=z, width=w, height=h)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png_bytes)))
+                self.send_header("Cache-Control", "public, max-age=1800")
+                self.end_headers()
+                self.wfile.write(png_bytes)
+            except Exception as ex:
+                self.send_error(500, f"Map preview error: {ex}")
+            return
+
         # Fallback file không tìm thấy
         self.send_error(404, "Not Found")
 
@@ -1924,6 +2149,20 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"status": "OK"})
             return
 
+        # 23. API Bật / Tắt Camera Native dự phòng (GStreamer v4l2src)
+        elif path == "/api/camera/start/":
+            ok, msg = CAMERA_CAPTURER.start()
+            if ok:
+                self.send_json({"status": "OK", "mode": msg})
+            else:
+                self.send_json({"error": msg}, status=400)
+            return
+
+        elif path == "/api/camera/stop/":
+            CAMERA_CAPTURER.stop()
+            self.send_json({"status": "OK"})
+            return
+
         self.send_json({"status": "OK"})
 
     def parse_form_data(self):
@@ -2118,6 +2357,13 @@ def _attach_gtk_webview_permissions(window):
                             settings.set_property(prop, True)
                         except Exception:
                             pass
+                    try:
+                        import gi
+                        gi.require_version("WebKit2", "4.1")
+                        from gi.repository import WebKit2
+                        settings.set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
                 if not getattr(bv.webview, "_vku_perm_hooked", False):
@@ -2243,6 +2489,8 @@ def main():
             )
             bridge.should_stop = True
             bridge.is_connected = False
+            SCREEN_CAPTURER.stop()
+            CAMERA_CAPTURER.stop()
             try:
                 if bridge.tcp_sock:
                     bridge.tcp_sock.close()

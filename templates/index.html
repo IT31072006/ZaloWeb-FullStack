@@ -831,9 +831,9 @@
           </div>
         </div>
 
-        <!-- Bản đồ thu nhỏ xem trước (OpenStreetMap iframe preview) -->
-        <div style="border:1px solid #d0d7de; border-radius:8px; overflow:hidden; position:relative; height:180px; background:#e5e3df;">
-          <iframe id="locationPreviewMap" style="width:100%; height:100%; border:none;" src="https://www.openstreetmap.org/export/embed.html?bbox=108.2424%2C15.9653%2C108.2624%2C15.9853&layer=mapnik&marker=15.9753%2C108.2524"></iframe>
+        <!-- Bản đồ thu nhỏ xem trước (Render trực tiếp từ OpenStreetMap tile) -->
+        <div style="border:1px solid #d0d7de; border-radius:8px; overflow:hidden; position:relative; height:180px; background:#e5ecf6;">
+          <img id="locationPreviewMap" alt="Bản đồ vị trí" style="width:100%; height:100%; object-fit:cover; display:block;" src="/api/map_preview/?lat=15.9753&lng=108.2524&z=16&w=440&h=180">
         </div>
       </div>
       <div class="modal-footer" style="padding:12px 20px; display:flex; justify-content:flex-end; gap:8px;">
