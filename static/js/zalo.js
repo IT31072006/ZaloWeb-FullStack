@@ -47,7 +47,16 @@ const state = {
   callInitiatorId: null,
   callConnected: false,
   currentCallType: 'video', // 'voice' or 'video'
+  activeCallConvId: null,
   pendingIncomingSignal: null,
+  callRelayActive: false,
+  callAudioCtx: null,
+  callAudioSource: null,
+  callAudioProcessor: null,
+  callAudioGain: null,
+  callVideoInterval: null,
+  remoteAudioCtx: null,
+  remoteAudioNextTime: 0,
   rtcConfig: {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
@@ -185,6 +194,25 @@ function escapeHtml(text) {
     .replace(/'/g, "&#039;");
 }
 
+function makeInitialsAvatar(name) {
+  const clean = (name || 'U').trim();
+  const words = clean.split(/\s+/);
+  let initials = 'U';
+  if (words.length >= 2) {
+    initials = (words[0][0] + words[words.length - 1][0]).toUpperCase();
+  } else if (clean.length >= 2) {
+    initials = clean.substring(0, 2).toUpperCase();
+  } else if (clean.length === 1) {
+    initials = clean.toUpperCase();
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><circle cx="32" cy="32" r="32" fill="#0068ff"/><text x="50%" y="54%" font-family="system-ui, -apple-system, sans-serif" font-size="22" font-weight="700" fill="#ffffff" dominant-baseline="middle" text-anchor="middle">${initials}</text></svg>`;
+  try {
+    return 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(svg)));
+  } catch (e) {
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  }
+}
+
 // Gentle Web Audio API Notification Sound
 function playNotificationSound() {
   if (!state.soundEnabled) return;
@@ -217,6 +245,10 @@ function playNotificationSound() {
 // ==============================================================================
 
 async function checkCurrentUser() {
+  if (window.location.pathname.includes('/auth')) {
+    // Đang ở màn hình đăng nhập/đăng ký thì không tải danh sách hội thoại
+    return;
+  }
   try {
     const res = await fetch('/api/me/');
     const data = await res.json();
@@ -225,8 +257,8 @@ async function checkCurrentUser() {
       updateUserUI();
       await loadConversations();
     } else {
-      // Auto login as default demo user 'quan' for seamless experience
-      await quickLogin('quan', false);
+      // Nếu chưa đăng nhập, chuyển hướng sang màn hình đăng nhập
+      window.location.href = '/auth/';
     }
   } catch (err) {
     console.error("Lỗi kiểm tra phiên đăng nhập:", err);
@@ -277,11 +309,20 @@ async function quickLogin(username, notify = true) {
         'Content-Type': 'application/json',
         'X-CSRFToken': getCookie('csrftoken'),
       },
-      body: JSON.stringify({ username: username, password: '123456' })
+      body: JSON.stringify({
+        username: username,
+        password: '123456',
+        server_ip: document.getElementById('authServerIp')?.value.trim() || localStorage.getItem('vku_server_ip') || '127.0.0.1',
+        server_port: document.getElementById('authServerPort')?.value.trim() || localStorage.getItem('vku_server_port') || '5555'
+      })
     });
     const data = await res.json();
     if (res.ok) {
       state.currentUser = data.user;
+      if (window.location.pathname.includes('/auth')) {
+        window.location.href = '/';
+        return;
+      }
       updateUserUI();
       closeModal('authModal');
       const popover = document.getElementById('userAccountPopover');
@@ -307,10 +348,10 @@ async function handleLogout() {
     state.currentConversationId = null;
     state.messages = [];
     if (state.syncTimer) clearInterval(state.syncTimer);
-    showToast("Đã đăng xuất tài khoản!");
-    openModal('authModal');
+    window.location.href = '/auth/';
   } catch (err) {
     console.error("Lỗi logout:", err);
+    window.location.href = '/auth/';
   }
 }
 
@@ -326,25 +367,52 @@ function switchAuthTab(tab) {
     if (btnReg) btnReg.classList.add('active');
     if (extra) extra.style.display = 'flex';
     if (btnSubmit) btnSubmit.innerText = 'Đăng ký tài khoản';
-    if (title) title.innerText = 'Đăng ký Zalo';
+    if (title) title.innerText = 'Đăng ký VKU NetChat';
   } else {
     if (btnReg) btnReg.classList.remove('active');
     if (btnLogin) btnLogin.classList.add('active');
     if (extra) extra.style.display = 'none';
     if (btnSubmit) btnSubmit.innerText = 'Đăng nhập';
-    if (title) title.innerText = 'Đăng nhập Zalo';
+    if (title) title.innerText = 'Đăng nhập VKU NetChat';
   }
 }
 
 async function handleAuthSubmit() {
   const isRegister = document.getElementById('authTabRegister')?.classList.contains('active');
+  const serverIp = document.getElementById('authServerIp')?.value.trim() || '127.0.0.1';
+  const serverPort = document.getElementById('authServerPort')?.value.trim() || '5555';
   const username = document.getElementById('authUsername')?.value.trim();
   const password = document.getElementById('authPassword')?.value.trim();
 
+  const alertBox = document.getElementById('authAlertBox');
+  function showAlert(msg, isSuccess = false) {
+    if (alertBox) {
+      alertBox.style.display = 'block';
+      alertBox.style.background = isSuccess ? '#e6f7ec' : '#fde8e8';
+      alertBox.style.color = isSuccess ? '#0d8a3a' : '#d32f2f';
+      alertBox.style.border = isSuccess ? '1px solid #b2e2be' : '1px solid #f8b4b4';
+      alertBox.innerText = msg;
+    }
+    showToast(msg);
+  }
+
   if (!username || !password) {
-    showToast("Vui lòng điền đầy đủ tên đăng nhập và mật khẩu!");
+    showAlert("Vui lòng điền đầy đủ tên đăng nhập và mật khẩu!");
     return;
   }
+
+  if (isRegister && password.length < 4) {
+    showAlert("Mật khẩu phải có ít nhất 4 ký tự!");
+    return;
+  }
+
+  // Lưu cấu hình IP và Port vào LocalStorage
+  localStorage.setItem('vku_server_ip', serverIp);
+  localStorage.setItem('vku_server_port', serverPort);
+  localStorage.setItem('zalo_server_ip', serverIp);
+  localStorage.setItem('zalo_server_port', serverPort);
+
+  const csrfToken = getCookie('csrftoken') || document.querySelector('[name=csrfmiddlewaretoken]')?.value || '';
 
   if (isRegister) {
     const displayName = document.getElementById('regDisplayName')?.value.trim() || username;
@@ -356,51 +424,55 @@ async function handleAuthSubmit() {
     formData.append('password', password);
     formData.append('display_name', displayName);
     formData.append('phone', phone);
-    if (avatarInput && avatarInput.files.length > 0) {
+    formData.append('server_ip', serverIp);
+    formData.append('server_port', serverPort);
+    if (avatarInput && avatarInput.files && avatarInput.files.length > 0) {
       formData.append('avatar', avatarInput.files[0]);
     }
 
     try {
+      showAlert("Đang đăng ký tài khoản...", true);
       const res = await fetch('/api/register/', {
         method: 'POST',
-        headers: { 'X-CSRFToken': getCookie('csrftoken') },
+        headers: { 'X-CSRFToken': csrfToken },
         body: formData
       });
       const data = await res.json();
       if (res.ok) {
         state.currentUser = data.user;
-        updateUserUI();
-        closeModal('authModal');
-        showToast("Đăng ký tài khoản thành công!");
-        loadConversations();
+        showAlert("Đăng ký thành công! Đang chuyển hướng vào VKU NetChat...", true);
+        setTimeout(() => {
+          window.location.href = '/';
+        }, 500);
       } else {
-        showToast(data.error || "Đăng ký thất bại!");
+        showAlert(data.error || "Đăng ký thất bại!");
       }
     } catch (err) {
-      showToast("Lỗi kết nối máy chủ khi đăng ký!");
+      showAlert("Lỗi kết nối máy chủ khi đăng ký: " + err.message);
     }
   } else {
     try {
+      showAlert("Đang đăng nhập...", true);
       const res = await fetch('/api/login/', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-CSRFToken': getCookie('csrftoken'),
+          'X-CSRFToken': csrfToken,
         },
-        body: JSON.stringify({ username, password })
+        body: JSON.stringify({ username, password, server_ip: serverIp, server_port: serverPort })
       });
       const data = await res.json();
       if (res.ok) {
         state.currentUser = data.user;
-        updateUserUI();
-        closeModal('authModal');
-        showToast(`Đăng nhập thành công: ${data.user.display_name}`);
-        loadConversations();
+        showAlert(`Đăng nhập thành công: ${data.user.display_name}! Đang vào VKU NetChat...`, true);
+        setTimeout(() => {
+          window.location.href = '/';
+        }, 500);
       } else {
-        showToast(data.error || "Sai tên đăng nhập hoặc mật khẩu!");
+        showAlert(data.error || "Sai tên đăng nhập hoặc mật khẩu!");
       }
     } catch (err) {
-      showToast("Lỗi kết nối máy chủ khi đăng nhập!");
+      showAlert("Lỗi kết nối máy chủ khi đăng nhập: " + err.message);
     }
   }
 }
@@ -442,8 +514,9 @@ async function saveProfile() {
 // 2. CONVERSATIONS MANAGEMENT & FILTERS
 // ==============================================================================
 
-async function loadConversations(searchQuery = '') {
+async function loadConversations(searchQuery = '', forceSelect = false) {
   try {
+    state.currentSearchQuery = searchQuery;
     let url = '/api/conversations/';
     if (searchQuery) url += `?q=${encodeURIComponent(searchQuery)}`;
     const res = await fetch(url);
@@ -452,14 +525,20 @@ async function loadConversations(searchQuery = '') {
     renderConversationsList();
 
     if (data.length > 0) {
-      if (!state.currentConversationId) {
+      if (!state.currentConversationId || forceSelect) {
         const defaultConv = data.find(c => c.title.includes('Cloud')) || data[0];
         selectConversation(defaultConv.id);
       } else {
         const exists = data.find(c => c.id === state.currentConversationId);
-        if (exists) selectConversation(exists.id);
+        if (exists) {
+          state.currentConversation = exists;
+          const chatTitle = document.getElementById('currentChatTitle');
+          if (chatTitle && exists.title) chatTitle.innerText = exists.title;
+        } else {
+          selectConversation(data[0].id);
+        }
       }
-    } else {
+    } else if (!state.currentConversationId) {
       // Nếu chưa có hội thoại nào, mở Cloud của tôi
       openMyCloud();
     }
@@ -512,14 +591,54 @@ function renderConversationsList() {
       ? 'Bạn có thể chuyển các hội thoại từ người lạ hoặc ít quan trọng vào mục Khác.'
       : 'Vào mục <b>Danh bạ</b> hoặc tìm kiếm bạn bè để bắt đầu nhắn tin!';
 
+    let searchPromptHtml = '';
+    if (state.currentSearchQuery && state.currentSearchQuery.trim()) {
+      const qVal = state.currentSearchQuery.trim();
+      searchPromptHtml = `
+        <div class="conversation-item" style="background:#e8f2ff; border-left:3px solid #0068ff; cursor:pointer; text-align:left; margin-bottom:12px; padding:10px 12px; border-radius:6px;" onclick="openNewChatModalWithQuery('${escapeHtml(qVal)}')">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <div style="background:#0068ff; color:#fff; width:38px; height:38px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:16px;">🔍</div>
+            <div>
+              <div style="color:#0068ff; font-weight:700; font-size:13.5px;">Tìm bạn: "${escapeHtml(qVal)}"</div>
+              <div style="color:#555; font-size:11.5px;">Bấm để tìm qua SĐT hoặc kết bạn mới</div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
     container.innerHTML = `
-      <div style="padding: 36px 16px; text-align: center; color: var(--zalo-text-muted); font-size: 13px;">
+      ${searchPromptHtml}
+      <div style="padding: 28px 16px; text-align: center; color: var(--zalo-text-muted); font-size: 13px;">
         <div style="font-size: 28px; margin-bottom: 8px;">${emptyIcon}</div>
         <div style="font-weight: 600; margin-bottom: 4px; color: var(--zalo-text-main);">${emptyTitle}</div>
         <div>${emptyDesc}</div>
       </div>
     `;
     return;
+  }
+
+  // Nếu đang tìm kiếm và có cuộc hội thoại, vẫn đưa gợi ý tìm kiếm người dùng mới lên đầu
+  if (state.currentSearchQuery && state.currentSearchQuery.trim()) {
+    const qVal = state.currentSearchQuery.trim();
+    const promptItem = document.createElement('div');
+    promptItem.className = 'conversation-item';
+    promptItem.style.background = '#e8f2ff';
+    promptItem.style.borderLeft = '3px solid #0068ff';
+    promptItem.style.cursor = 'pointer';
+    promptItem.style.padding = '10px 12px';
+    promptItem.style.marginBottom = '4px';
+    promptItem.innerHTML = `
+      <div style="display:flex; align-items:center; gap:10px;">
+        <div style="background:#0068ff; color:#fff; width:38px; height:38px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:16px;">🔍</div>
+        <div>
+          <div style="color:#0068ff; font-weight:700; font-size:13.5px;">Tìm người dùng: "${escapeHtml(qVal)}"</div>
+          <div style="color:#555; font-size:11.5px;">Bấm để tìm qua SĐT hoặc kết bạn mới</div>
+        </div>
+      </div>
+    `;
+    promptItem.onclick = () => openNewChatModalWithQuery(qVal);
+    container.appendChild(promptItem);
   }
 
   list.forEach(conv => {
@@ -533,19 +652,30 @@ function renderConversationsList() {
     item.className = `conversation-item ${isActive ? 'active' : ''} ${isPinned ? 'is-pinned' : ''}`;
     item.onclick = () => selectConversation(conv.id);
 
-    const snippetText = conv.last_message ? conv.last_message.preview : 'Bắt đầu cuộc trò chuyện';
+    const convTitle = conv.title || conv.name || 'Hội thoại';
+    const fallbackAv = makeInitialsAvatar(convTitle);
+    const avUrl = conv.avatar_url || fallbackAv;
+
+    let snippetText = 'Bắt đầu cuộc trò chuyện';
+    if (conv.last_message) {
+      if (typeof conv.last_message === 'object') {
+        snippetText = conv.last_message.preview || conv.last_message.content || 'Tin nhắn mới';
+      } else {
+        snippetText = String(conv.last_message);
+      }
+    }
     const unreadHtml = conv.unread_count > 0 ? `<div class="unread-badge">${conv.unread_count}</div>` : '';
     const groupBadge = conv.is_group ? `<span class="group-badge-icon">👥</span>` : '';
 
     item.innerHTML = `
       <div class="item-avatar-wrapper">
-        <img src="${conv.avatar_url}" alt="Avatar">
+        <img src="${avUrl}" onerror="this.onerror=null; this.src='${fallbackAv}';" alt="">
         ${groupBadge}
       </div>
       <div class="item-details">
         <div class="item-top-row">
-          <div class="item-name" title="${escapeHtml(conv.title)}">${escapeHtml(conv.title)}${pinBadge}${muteBadge}</div>
-          <div class="item-time">${conv.time_label || ''}</div>
+          <div class="item-name" title="${escapeHtml(convTitle)}">${escapeHtml(convTitle)}${pinBadge}${muteBadge}</div>
+          <div class="item-time">${conv.time_label || conv.updated_at || ''}</div>
         </div>
         <div class="item-bottom-row">
           <div class="item-snippet" title="${escapeHtml(snippetText)}">${escapeHtml(snippetText)}</div>
@@ -567,28 +697,45 @@ async function selectConversation(convId) {
     const conv = await res.json();
     state.currentConversation = conv;
 
+    const convTitle = conv.title || conv.name || 'Hội thoại';
+    const fallbackAv = makeInitialsAvatar(convTitle);
+
     // Update Header
     const chatTitle = document.getElementById('currentChatTitle');
-    if (chatTitle) chatTitle.innerText = conv.title;
+    if (chatTitle) chatTitle.innerText = convTitle;
 
     const chatAvatar = document.getElementById('currentChatAvatar');
-    if (chatAvatar) chatAvatar.src = conv.avatar_url;
+    if (chatAvatar) {
+      chatAvatar.src = conv.avatar_url || fallbackAv;
+      chatAvatar.onerror = function() { this.onerror = null; this.src = fallbackAv; };
+      chatAvatar.alt = "";
+    }
 
     const chatSubtitle = document.getElementById('currentChatSubtitle');
     if (chatSubtitle) {
-      chatSubtitle.innerHTML = conv.is_group
-        ? `<span class="online-indicator"></span> ${conv.member_count} thành viên`
-        : `<span class="online-indicator"></span> Đang hoạt động`;
+      const e2eeBadge = `<span class="e2ee-badge" title="Mã hóa đầu cuối AES-256-GCM bảo vệ trên đường truyền Socket TCP" style="display:inline-flex; align-items:center; gap:3px; font-size:11px; margin-left:8px; color:#10b981; font-weight:600; background:rgba(16,185,129,0.12); padding:2px 8px; border-radius:10px;">🛡️ Bảo mật E2EE</span>`;
+      chatSubtitle.innerHTML = (conv.is_group
+        ? `<span class="online-indicator"></span> ${conv.member_count || 2} thành viên`
+        : `<span class="online-indicator"></span> Đang hoạt động`) + e2eeBadge;
     }
 
     const chatInput = document.getElementById('chatInputText');
-    if (chatInput) chatInput.placeholder = `Nhập @, tin nhắn tới ${conv.title}`;
+    if (chatInput) chatInput.placeholder = `Nhập @, tin nhắn tới ${convTitle}`;
 
     // Update Pinned Message Banner
     updatePinnedMessageBanner(conv.pinned_message);
 
     // Update Cloud Storage Banner (My Cloud Drive View)
     const cloudBanner = document.getElementById('cloudStorageBanner');
+    if (cloudBanner) {
+      const isCloud = conv.is_cloud || convTitle.includes('Cloud');
+      if (isCloud) {
+        cloudBanner.style.display = 'flex';
+        loadCloudStorageMetrics();
+      } else {
+        cloudBanner.style.display = 'none';
+      }
+    }
     if (cloudBanner) {
       if (conv.is_cloud || conv.title === 'Cloud của tôi') {
         cloudBanner.style.display = 'flex';
@@ -968,8 +1115,10 @@ function renderSkeletonTimeline() {
   `;
 }
 
-async function loadMessages(convId) {
-  renderSkeletonTimeline();
+async function loadMessages(convId, showSkeleton = true) {
+  if (showSkeleton && state.messages.length === 0) {
+    renderSkeletonTimeline();
+  }
   try {
     const res = await fetch(`/api/conversations/${convId}/messages/`);
     const data = await res.json();
@@ -995,6 +1144,18 @@ function getMessageDateKey(dateStr) {
   return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
 }
 
+function formatMessageTime(msg) {
+  if (msg.created_at) {
+    try {
+      const d = new Date(msg.created_at);
+      if (!isNaN(d.getTime())) {
+        return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+      }
+    } catch (e) {}
+  }
+  return msg.formatted_time || msg.timestamp || '';
+}
+
 function formatDateLabel(dateStr) {
   if (!dateStr) return 'Gần đây';
   const d = new Date(dateStr);
@@ -1016,25 +1177,431 @@ function formatDateLabel(dateStr) {
   return `${dayName}, ${dd}/${mm}/${yyyy}`;
 }
 
+function _matchesCloudFilter(msg) {
+  const isCloud = state.currentConversation?.is_cloud || state.currentConversation?.title === 'Cloud của tôi';
+  if (!isCloud || !state.cloudFilterCat || state.cloudFilterCat === 'all') return true;
+  if (state.cloudFilterCat === 'image') return msg.message_type === 'image';
+  if (state.cloudFilterCat === 'file') return msg.message_type === 'file';
+  if (state.cloudFilterCat === 'code') return msg.message_type === 'code';
+  if (state.cloudFilterCat === 'voice') return msg.message_type === 'audio';
+  if (state.cloudFilterCat === 'link') {
+    return msg.content && (msg.content.includes('http://') || msg.content.includes('https://'));
+  }
+  return true;
+}
+
+function buildReactionsRowHtml(msg) {
+  if (!msg.reactions || msg.reactions.length === 0) return '';
+  const currentUsername = state.currentUser ? state.currentUser.username : '';
+  const pills = msg.reactions.map(r => {
+    const isMine = r.users && r.users.includes(currentUsername);
+    const usersTooltip = escapeHtml((r.users || []).join(', '));
+    return `
+      <span class="reaction-pill ${isMine ? 'reacted-by-me' : ''}" 
+            title="${usersTooltip}" 
+            onclick="event.stopPropagation(); toggleReaction(${msg.id}, '${r.emoji}')">
+        ${r.emoji} <span class="react-count">${r.count}</span>
+      </span>
+    `;
+  }).join('');
+  return `<div class="msg-reactions-row">${pills}</div>`;
+}
+
+function buildMessageRowElement(msg) {
+  if (msg.message_type === 'system') {
+    const sysDiv = document.createElement('div');
+    sysDiv.className = 'system-message-row';
+    sysDiv.style.cssText = 'display:flex; justify-content:center; margin:8px 0;';
+    sysDiv.innerHTML = `<span style="background:rgba(0,0,0,0.06); color:var(--zalo-text-muted); font-size:12px; padding:3px 12px; border-radius:12px;">${escapeHtml(msg.content)}</span>`;
+    return sysDiv;
+  }
+
+  const isMe = msg.is_me;
+  const isRecalled = msg.is_recalled;
+  const row = document.createElement('div');
+  row.className = `message-row ${isMe ? 'me' : 'other'} ${isRecalled ? 'recalled' : ''}`;
+  row.dataset.msgId = msg.id;
+  if (msg.created_at) row.dataset.dateKey = getMessageDateKey(msg.created_at);
+
+  let bodyHtml = '';
+  const attName = (msg.attachment_name || msg.attachment_url || '').toLowerCase();
+  const isImageMsg = (msg.message_type === 'image') ||
+    (attName && (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].some(ext => attName.endsWith(ext)))) ||
+    (msg.attachment_url && (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].some(ext => msg.attachment_url.toLowerCase().endsWith(ext))));
+  const isVideoMsg = (!isImageMsg && ((msg.message_type === 'video') ||
+    (attName && (['.mp4', '.mov', '.mkv', '.avi', '.flv', '.wmv', '.m4v'].some(ext => attName.endsWith(ext)) || (attName.endsWith('.webm') && !attName.includes('voice'))))));
+  const isAudioMsg = (!isImageMsg && !isVideoMsg && ((msg.message_type === 'audio') ||
+    (attName && (['.mp3', '.wav', '.ogg', '.m4a'].some(ext => attName.endsWith(ext)) || (attName.endsWith('.webm') && attName.includes('voice'))))));
+
+  if (isRecalled) {
+    bodyHtml = `
+      <div class="msg-recalled-text">
+        <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor;"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8 0-1.85.63-3.55 1.69-4.9L16.9 18.31C15.55 19.37 13.85 20 12 20zm6.31-3.1L7.1 5.69C8.45 4.63 10.15 4 12 4c4.42 0 8 3.58 8 8 0 1.85-.63 3.55-1.69 4.9z"/></svg>
+        <span>Tin nhắn đã được thu hồi</span>
+      </div>
+    `;
+  } else if (msg.message_type === 'code') {
+    bodyHtml = `
+      <div class="code-snippet-box">
+        <div class="code-header-bar">
+          <span class="code-language-tag">${escapeHtml(msg.code_language || 'CODE')}</span>
+          <button class="copy-code-btn" onclick="copyCode(this)">Sao chép mã</button>
+        </div>
+        <pre><code>${escapeHtml(msg.content)}</code></pre>
+      </div>
+    `;
+  } else if (isImageMsg) {
+    const imgUrl = msg.attachment_url || (msg.content && (msg.content.startsWith('/media/') || msg.content.startsWith('http') || msg.content.startsWith('blob:') || msg.content.startsWith('data:')) ? msg.content : '');
+    let captionText = (msg.content || '').trim();
+    const isSystemOrFileLink = !captionText ||
+      captionText === 'Hình ảnh' ||
+      captionText === '[Hình ảnh]' ||
+      captionText === msg.attachment_name ||
+      captionText === msg.attachment_url ||
+      captionText.startsWith('Đã gửi ') ||
+      captionText.startsWith('/media/') ||
+      captionText.startsWith('media/') ||
+      captionText.startsWith('attachments/') ||
+      captionText.startsWith('/attachments/') ||
+      captionText.startsWith('http://') ||
+      captionText.startsWith('https://') ||
+      captionText.startsWith('blob:') ||
+      captionText.startsWith('data:') ||
+      captionText.includes('/attachments/') ||
+      ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].some(ext => captionText.toLowerCase().endsWith(ext)) ||
+      (msg.attachment_name && captionText.toLowerCase().includes(msg.attachment_name.toLowerCase()));
+
+    bodyHtml = `
+      <div class="msg-image-card" onclick="openLightbox('${imgUrl}')">
+        <img src="${imgUrl}" alt="Hình ảnh" onload="onTimelineMediaLoaded()" onerror="this.onerror=null; this.src='/static/images/image-placeholder.png';">
+      </div>
+      ${!isSystemOrFileLink ? `<div class="msg-image-caption" style="margin-top:4px; font-size:13.5px; line-height:1.4;">${escapeHtml(captionText)}</div>` : ''}
+    `;
+  } else if (isVideoMsg) {
+    const vidUrl = msg.attachment_url || '';
+    let captionText = (msg.content || '').trim();
+    const isSystemOrFileLink = !captionText ||
+      captionText === 'Video' ||
+      captionText === '[Video]' ||
+      captionText === msg.attachment_name ||
+      captionText.startsWith('Đã gửi ') ||
+      captionText.startsWith('/media/') ||
+      captionText.startsWith('media/') ||
+      captionText.startsWith('attachments/') ||
+      captionText.startsWith('/attachments/') ||
+      captionText.startsWith('http') ||
+      captionText.includes('/attachments/') ||
+      ['.mp4', '.mov', '.mkv', '.avi', '.flv', '.wmv', '.m4v', '.webm'].some(ext => captionText.toLowerCase().endsWith(ext)) ||
+      (msg.attachment_name && captionText.toLowerCase().includes(msg.attachment_name.toLowerCase()));
+
+    bodyHtml = `
+      <div class="msg-video-card" style="max-width:380px; border-radius:10px; overflow:hidden; background:#000; box-shadow:0 3px 12px rgba(0,0,0,0.18);">
+        <video controls preload="metadata" playsinline style="width:100%; max-height:280px; display:block; border-radius:10px; outline:none; background:#000;" src="${vidUrl}">
+          Trình duyệt không hỗ trợ phát video.
+        </video>
+      </div>
+      ${!isSystemOrFileLink ? `<div style="margin-top:6px; font-size:13.5px; line-height:1.4;">${escapeHtml(captionText)}</div>` : ''}
+    `;
+  } else if (isAudioMsg) {
+    const audioUrl = msg.attachment_url || '';
+    const durLabel = escapeHtml(msg.formatted_duration || 'Thoại');
+    bodyHtml = `
+      <div class="msg-audio-card">
+        <button class="audio-play-btn" onclick="togglePlayAudio(this, '${audioUrl}')">▶</button>
+        <div class="audio-waveform-canvas">
+          <div class="wave-bar"></div>
+          <div class="wave-bar" style="height:14px;"></div>
+          <div class="wave-bar" style="height:10px;"></div>
+          <div class="wave-bar" style="height:18px;"></div>
+          <div class="wave-bar" style="height:12px;"></div>
+          <div class="wave-bar" style="height:16px;"></div>
+          <div class="wave-bar" style="height:8px;"></div>
+        </div>
+        <span class="audio-duration-label">${durLabel}</span>
+      </div>
+    `;
+  } else if (msg.message_type === 'file') {
+    const fileUrl = msg.attachment_url || '#';
+    bodyHtml = `
+      <a class="msg-file-card" href="${fileUrl}" download="${escapeHtml(msg.attachment_name || 'file')}">
+        <div class="file-icon-box">📄</div>
+        <div class="file-details">
+          <div class="file-name-text">${escapeHtml(msg.attachment_name || 'Tệp đính kèm')}</div>
+          <div class="file-size-text">${escapeHtml(msg.attachment_size || 'Tải về')}</div>
+        </div>
+      </a>
+    `;
+  } else if (msg.message_type === 'call') {
+    const isCallVideo = msg.code_language === 'video';
+    const status = msg.call_status || 'completed';
+    let callTitle = '';
+    let callSubtitle = '';
+
+    if (status === 'completed') {
+      callTitle = isMe 
+        ? (isCallVideo ? "Cuộc gọi video đi" : "Cuộc gọi thoại đi")
+        : (isCallVideo ? "Cuộc gọi video đến" : "Cuộc gọi thoại đến");
+      callSubtitle = msg.formatted_duration ? `Thời gian: ${msg.formatted_duration}` : (msg.content || 'Đã kết nối');
+    } else if (status === 'missed') {
+      callTitle = isMe ? "Cuộc gọi không nhấc máy" : "Cuộc gọi nhỡ";
+      callSubtitle = isMe ? "Đối phương không trả lời" : `Bạn đã bỏ lỡ cuộc gọi ${isCallVideo ? 'video' : 'thoại'}`;
+    } else if (status === 'rejected') {
+      callTitle = isMe ? "Cuộc gọi bị từ chối" : "Đã từ chối cuộc gọi";
+      callSubtitle = "Máy bận";
+    } else {
+      callTitle = isCallVideo ? "Cuộc gọi video" : "Cuộc gọi thoại";
+      callSubtitle = msg.content || "Đã kết thúc";
+    }
+
+    const iconSvg = isCallVideo
+      ? `<svg viewBox="0 0 24 24"><path d="M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z"/></svg>`
+      : `<svg viewBox="0 0 24 24"><path d="M20.01 15.38c-1.23 0-2.42-.2-3.53-.56-.35-.12-.74-.03-1.01.24l-1.57 1.97c-2.83-1.35-5.48-3.9-6.89-6.83l1.95-1.66c.27-.28.35-.67.24-1.02-.37-1.11-.56-2.3-.56-3.53 0-.54-.45-.99-.99-.99H4.19C3.65 3 3 3.24 3 3.99 3 13.28 10.73 21 20.01 21c.71 0 .99-.63.99-1.18v-3.45c0-.54-.45-.99-.99-.99z"/></svg>`;
+
+    bodyHtml = `
+      <div class="msg-call-card ${status === 'missed' ? 'is-missed' : ''}">
+        <div class="call-card-icon-box ${status === 'missed' ? 'missed' : (isMe ? 'outgoing' : 'incoming')}">
+          ${iconSvg}
+        </div>
+        <div class="call-card-info">
+          <div class="call-card-title">${escapeHtml(callTitle)}</div>
+          <div class="call-card-subtitle">${escapeHtml(callSubtitle)}</div>
+        </div>
+        <button class="call-card-retry-btn" onclick="startWebRTCCall('${isCallVideo ? 'video' : 'voice'}')" title="Gọi lại">
+          Gọi lại
+        </button>
+      </div>
+    `;
+  } else if (msg.message_type === 'location') {
+    let lat = msg.latitude;
+    let lng = msg.longitude;
+    let locAddress = msg.location_address || msg.content || 'Vị trí đã chia sẻ';
+    if ((!lat || !lng) && msg.code_language && msg.code_language.includes(',')) {
+      const parts = msg.code_language.split(',');
+      lat = parseFloat(parts[0]);
+      lng = parseFloat(parts[1]);
+    }
+    if (!lat) lat = 15.9753;
+    if (!lng) lng = 108.2524;
+    const osmBbox = `${(parseFloat(lng) - 0.008).toFixed(4)}%2C${(parseFloat(lat) - 0.006).toFixed(4)}%2C${(parseFloat(lng) + 0.008).toFixed(4)}%2C${(parseFloat(lat) + 0.006).toFixed(4)}`;
+    const osmIframeUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${osmBbox}&layer=mapnik&marker=${lat}%2C${lng}`;
+    const gmapsUrl = `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
+    const gmapsDirUrl = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`;
+    const coordsStr = `${parseFloat(lat).toFixed(6)}, ${parseFloat(lng).toFixed(6)}`;
+
+    bodyHtml = `
+      <div class="msg-location-card">
+        <div style="padding:10px 12px; background:#f4f7fb; border-bottom:1px solid #e1e7ee; display:flex; align-items:flex-start; gap:8px;">
+          <div style="font-size:20px; line-height:1; flex-shrink:0;">📍</div>
+          <div style="flex:1; min-width:0;">
+            <div style="font-weight:700; font-size:13.5px; color:#0b3c6d; line-height:1.3; word-break:break-word;">
+              ${escapeHtml(locAddress)}
+            </div>
+            <div style="font-size:11px; color:#6b7280; margin-top:2px; font-family:monospace;">
+              Tọa độ: ${coordsStr}
+            </div>
+          </div>
+        </div>
+        <div style="height:150px; position:relative; background:#e5e3df;">
+          <iframe style="width:100%; height:100%; border:none; pointer-events:auto;" src="${osmIframeUrl}"></iframe>
+        </div>
+        <div style="padding:8px 10px; background:#ffffff; display:flex; gap:6px; justify-content:space-between; border-top:1px solid #edf2f7;">
+          <a href="${gmapsUrl}" target="_blank" rel="noopener noreferrer" style="flex:1; text-align:center; padding:5px 6px; background:#0068ff; color:#fff; text-decoration:none; border-radius:6px; font-size:11.5px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; gap:4px;">
+            <span>🗺️ Google Maps</span>
+          </a>
+          <a href="${gmapsDirUrl}" target="_blank" rel="noopener noreferrer" style="flex:1; text-align:center; padding:5px 6px; background:#0ea5e9; color:#fff; text-decoration:none; border-radius:6px; font-size:11.5px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; gap:4px;">
+            <span>🚗 Chỉ đường</span>
+          </a>
+          <button type="button" onclick="navigator.clipboard.writeText('${coordsStr}'); showToast('Đã sao chép tọa độ: ${coordsStr}');" style="padding:5px 8px; background:#f1f5f9; border:1px solid #cbd5e1; border-radius:6px; cursor:pointer; font-size:11.5px; font-weight:600; color:#334155;" title="Sao chép tọa độ">
+            📋
+          </button>
+        </div>
+      </div>
+    `;
+  } else {
+    let textContent = msg.content || '';
+    if (textContent.startsWith('[ENC:AES-256-GCM]')) {
+      textContent = textContent.replace('[ENC:AES-256-GCM]', '');
+    }
+    bodyHtml = `<div>${escapeHtml(textContent)}</div>`;
+  }
+
+  let quoteHtml = '';
+  if (msg.reply_to_details && !isRecalled) {
+    const qSender = escapeHtml(msg.reply_to_details.sender_name || 'Người dùng');
+    let qSnippet = msg.reply_to_details.content || '';
+    if (msg.reply_to_details.message_type === 'image') qSnippet = '[Hình ảnh]';
+    else if (msg.reply_to_details.message_type === 'file') qSnippet = '[Tệp tin]';
+    else if (msg.reply_to_details.message_type === 'audio') qSnippet = '[Tin nhắn thoại]';
+    else if (msg.reply_to_details.message_type === 'code') qSnippet = '[Đoạn mã code]';
+    else if (msg.reply_to_details.message_type === 'location') qSnippet = `[Vị trí] ${msg.reply_to_details.location_address || msg.reply_to_details.content || ''}`;
+
+    quoteHtml = `
+      <div class="msg-quote-card" onclick="scrollToMessage(${msg.reply_to_details.id})" title="Nhấp để cuộn tới tin nhắn được trích dẫn">
+        <div class="quote-body">
+          <div class="quote-sender">${qSender}</div>
+          <div class="quote-snippet">${escapeHtml(qSnippet)}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  const reactionsHtml = buildReactionsRowHtml(msg);
+
+  const actionsToolbarHtml = `
+    <div class="msg-actions-toolbar">
+      <div class="quick-reactions">
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '❤️')" title="Yêu thích">❤️</button>
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '👍')" title="Thích">👍</button>
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😂')" title="Haha">😂</button>
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😮')" title="Wow">😮</button>
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😢')" title="Buồn">😢</button>
+        <button type="button" class="react-btn" onclick="event.stopPropagation(); toggleReaction(${msg.id}, '😡')" title="Phẫn nộ">😡</button>
+      </div>
+      <div class="action-divider"></div>
+      <button type="button" class="msg-action-icon-btn" onclick="startReplyMessage(${msg.id})" title="Trả lời">
+        <svg viewBox="0 0 24 24"><path d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z"/></svg>
+      </button>
+      <button type="button" class="msg-action-icon-btn" onclick="pinConversationMessage(${msg.id})" title="Ghim tin nhắn">
+        <svg viewBox="0 0 24 24"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>
+      </button>
+      <div class="msg-more-dropdown-container">
+        <button type="button" class="msg-action-icon-btn btn-more" onclick="toggleMsgMoreMenu(event, ${msg.id})" title="Thao tác khác">
+          <svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
+        </button>
+        <div class="msg-more-menu" id="msgMoreMenu_${msg.id}">
+          <div class="msg-more-item" onclick="openForwardModal(${msg.id})"><span>↗️ Chuyển tiếp</span></div>
+          ${isMe && !isRecalled ? `<div class="msg-more-item text-danger" onclick="recallMessage(${msg.id})"><span>🚫 Thu hồi</span></div>` : ''}
+          <div class="msg-more-item" onclick="deleteMessageForMe(${msg.id})"><span>🗑️ Xóa ở phía tôi</span></div>
+          <div class="msg-more-item" onclick="copyMessageContent(${msg.id})"><span>📋 Sao chép tin nhắn</span></div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  let statusHtml = '';
+  if (isMe && !isRecalled) {
+    const members = state.currentConversation?.members || [];
+    const otherMembers = members.filter(m => m.id !== (state.currentUser ? state.currentUser.id : null));
+
+    if (state.currentConversation?.is_group) {
+      const readers = otherMembers.filter(m => (m.last_read_message_id || 0) >= msg.id);
+      if (readers.length > 0) {
+        const names = readers.map(r => r.display_name).join(', ');
+        const avatarImgs = readers.slice(0, 3).map(r => `<img src="${r.avatar_url}" title="${escapeHtml(r.display_name)} đã xem" />`).join('');
+        const moreCount = readers.length > 3 ? `<span style="font-size:10px; margin-left:2px; font-weight:700;">+${readers.length - 3}</span>` : '';
+        statusHtml = `
+          <div class="msg-status-indicator seen" title="${escapeHtml(names)} đã xem">
+            <span class="msg-status-text">Đã xem</span>
+            <div class="seen-avatars-cluster">${avatarImgs}${moreCount}</div>
+          </div>
+        `;
+      } else {
+        statusHtml = `
+          <div class="msg-status-indicator delivered" title="Đã nhận">
+            <span class="msg-status-text">Đã nhận</span>
+            <span>✓✓</span>
+          </div>
+        `;
+      }
+    } else {
+      const other = otherMembers[0];
+      if (other && (other.last_read_message_id || 0) >= msg.id) {
+        statusHtml = `
+          <div class="msg-status-indicator seen" title="${escapeHtml(other.display_name)} đã xem">
+            <span class="msg-status-text">Đã xem</span>
+            <img class="seen-mini-avatar" src="${other.avatar_url}" alt="${escapeHtml(other.display_name)}">
+          </div>
+        `;
+      } else {
+        statusHtml = `
+          <div class="msg-status-indicator delivered" title="Đã nhận">
+            <span class="msg-status-text">Đã nhận</span>
+            <span>✓✓</span>
+          </div>
+        `;
+      }
+    }
+  }
+
+  const sName = msg.sender_name || msg.sender || 'Hệ thống';
+  const sFallback = makeInitialsAvatar(sName);
+  const sAvatar = msg.sender_avatar || sFallback;
+
+  row.innerHTML = `
+    ${actionsToolbarHtml}
+    <img class="msg-avatar" src="${sAvatar}" onerror="this.onerror=null; this.src='${sFallback}';" alt="">
+    <div class="msg-content-wrapper">
+      <span class="msg-sender-name">${escapeHtml(sName)}</span>
+      <div class="msg-bubble">
+        ${quoteHtml}
+        ${bodyHtml}
+        <div class="msg-meta-row">
+          <span>${formatMessageTime(msg)}</span>
+          ${msg.is_encrypted ? '<span title="Được bảo vệ bằng mã hóa đầu cuối E2EE (AES-256-GCM)" style="font-size:10.5px; margin-left:4px; opacity:0.85; cursor:help;">🛡️</span>' : ''}
+          ${statusHtml}
+        </div>
+      </div>
+      ${reactionsHtml}
+    </div>
+  `;
+  return row;
+}
+
+function appendMessageToTimeline(msg) {
+  const timeline = document.getElementById('chatTimeline');
+  if (!timeline || !msg) return;
+  if (!_matchesCloudFilter(msg)) return;
+
+  const emptyState = timeline.querySelector('.empty-chat-state');
+  if (emptyState) timeline.innerHTML = '';
+
+  const msgDateKey = getMessageDateKey(msg.created_at);
+  const lastRowWithDate = timeline.querySelector('.message-row:last-of-type');
+  const prevDateKey = lastRowWithDate ? lastRowWithDate.dataset.dateKey : '';
+  if (msgDateKey && msgDateKey !== prevDateKey) {
+    const dateDivider = document.createElement('div');
+    dateDivider.className = 'date-divider';
+    dateDivider.dataset.dateKey = msgDateKey;
+    dateDivider.innerHTML = `<span class="date-pill">${formatDateLabel(msg.created_at)}</span>`;
+    timeline.appendChild(dateDivider);
+  }
+
+  timeline.appendChild(buildMessageRowElement(msg));
+}
+
+function updateMessageRowReactions(msg) {
+  if (!msg) return;
+  const row = document.querySelector(`.message-row[data-msg-id="${msg.id}"]`) ||
+              (msg.temp_id ? document.querySelector(`.message-row[data-msg-id="${msg.temp_id}"]`) : null);
+  if (!row) return;
+  const wrapper = row.querySelector('.msg-content-wrapper');
+  if (!wrapper) return;
+  const existing = wrapper.querySelector('.msg-reactions-row');
+  const html = buildReactionsRowHtml(msg);
+  if (existing) {
+    if (html) existing.outerHTML = html;
+    else existing.remove();
+  } else if (html) {
+    wrapper.insertAdjacentHTML('beforeend', html);
+  }
+}
+
+function updateMessageRowRecalled(msg) {
+  if (!msg) return;
+  const row = document.querySelector(`.message-row[data-msg-id="${msg.id}"]`);
+  if (!row) return;
+  const newRow = buildMessageRowElement(msg);
+  row.replaceWith(newRow);
+}
+
 function renderTimeline() {
   const timeline = document.getElementById('chatTimeline');
   if (!timeline) return;
 
   let messagesToRender = state.messages;
-
-  // If in My Cloud Drive, apply category filter chip
   const isCloud = state.currentConversation?.is_cloud || state.currentConversation?.title === 'Cloud của tôi';
   if (isCloud && state.cloudFilterCat && state.cloudFilterCat !== 'all') {
-    messagesToRender = state.messages.filter(msg => {
-      if (state.cloudFilterCat === 'image') return msg.message_type === 'image';
-      if (state.cloudFilterCat === 'file') return msg.message_type === 'file';
-      if (state.cloudFilterCat === 'code') return msg.message_type === 'code';
-      if (state.cloudFilterCat === 'voice') return msg.message_type === 'audio';
-      if (state.cloudFilterCat === 'link') {
-        return msg.content && (msg.content.includes('http://') || msg.content.includes('https://'));
-      }
-      return true;
-    });
+    messagesToRender = state.messages.filter(_matchesCloudFilter);
   }
 
   if (messagesToRender.length === 0) {
@@ -1050,7 +1617,9 @@ function renderTimeline() {
     return;
   }
 
-  timeline.innerHTML = '';
+  // Tắt animation hàng loạt khi render lại toàn bộ lịch sử để tránh nhấp nháy/giật lag
+  timeline.classList.add('no-row-anim');
+  const fragment = document.createDocumentFragment();
   let lastDateKey = null;
 
   messagesToRender.forEach(msg => {
@@ -1059,260 +1628,16 @@ function renderTimeline() {
       lastDateKey = msgDateKey;
       const dateDivider = document.createElement('div');
       dateDivider.className = 'date-divider';
+      dateDivider.dataset.dateKey = msgDateKey;
       dateDivider.innerHTML = `<span class="date-pill">${formatDateLabel(msg.created_at)}</span>`;
-      timeline.appendChild(dateDivider);
+      fragment.appendChild(dateDivider);
     }
-
-    // System Message (Notification of group events)
-    if (msg.message_type === 'system') {
-      const sysDiv = document.createElement('div');
-      sysDiv.className = 'system-message-row';
-      sysDiv.style.cssText = 'display:flex; justify-content:center; margin:8px 0;';
-      sysDiv.innerHTML = `<span style="background:rgba(0,0,0,0.06); color:var(--zalo-text-muted); font-size:12px; padding:3px 12px; border-radius:12px;">${escapeHtml(msg.content)}</span>`;
-      timeline.appendChild(sysDiv);
-      return;
-    }
-
-    const isMe = msg.is_me;
-    const isRecalled = msg.is_recalled;
-    const row = document.createElement('div');
-    row.className = `message-row ${isMe ? 'me' : 'other'} ${isRecalled ? 'recalled' : ''}`;
-    row.dataset.msgId = msg.id;
-
-    let bodyHtml = '';
-
-    if (isRecalled) {
-      bodyHtml = `
-        <div class="msg-recalled-text">
-          <svg viewBox="0 0 24 24" style="width:14px;height:14px;fill:currentColor;"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8 0-1.85.63-3.55 1.69-4.9L16.9 18.31C15.55 19.37 13.85 20 12 20zm6.31-3.1L7.1 5.69C8.45 4.63 10.15 4 12 4c4.42 0 8 3.58 8 8 0 1.85-.63 3.55-1.69 4.9z"/></svg>
-          <span>Tin nhắn đã được thu hồi</span>
-        </div>
-      `;
-    } else if (msg.message_type === 'code') {
-      bodyHtml = `
-        <div class="code-snippet-box">
-          <div class="code-header-bar">
-            <span class="code-language-tag">${escapeHtml(msg.code_language || 'CODE')}</span>
-            <button class="copy-code-btn" onclick="copyCode(this)">Sao chép mã</button>
-          </div>
-          <pre><code>${escapeHtml(msg.content)}</code></pre>
-        </div>
-      `;
-    } else if (msg.message_type === 'image') {
-      const imgUrl = msg.attachment_url || '';
-      bodyHtml = `
-        <div class="msg-image-card" onclick="openLightbox('${imgUrl}')">
-          <img src="${imgUrl}" alt="Hình ảnh">
-        </div>
-        ${msg.content && msg.content !== msg.attachment_name ? `<div style="margin-top:4px;">${escapeHtml(msg.content)}</div>` : ''}
-      `;
-    } else if (msg.message_type === 'audio') {
-      const audioUrl = msg.attachment_url || '';
-      bodyHtml = `
-        <div class="msg-audio-card">
-          <button class="audio-play-btn" onclick="togglePlayAudio(this, '${audioUrl}')">▶</button>
-          <div class="audio-waveform-canvas">
-            <div class="wave-bar"></div>
-            <div class="wave-bar" style="height:14px;"></div>
-            <div class="wave-bar" style="height:10px;"></div>
-            <div class="wave-bar" style="height:18px;"></div>
-            <div class="wave-bar" style="height:12px;"></div>
-            <div class="wave-bar" style="height:16px;"></div>
-            <div class="wave-bar" style="height:8px;"></div>
-          </div>
-          <span class="audio-duration-label">0:15</span>
-        </div>
-      `;
-    } else if (msg.message_type === 'file') {
-      const fileUrl = msg.attachment_url || '#';
-      bodyHtml = `
-        <a class="msg-file-card" href="${fileUrl}" target="_blank" download="${escapeHtml(msg.attachment_name || 'file')}">
-          <div class="file-icon-box">📄</div>
-          <div class="file-details">
-            <div class="file-name-text">${escapeHtml(msg.attachment_name || 'Tệp đính kèm')}</div>
-            <div class="file-size-text">${escapeHtml(msg.attachment_size || 'Tải về')}</div>
-          </div>
-        </a>
-      `;
-    } else if (msg.message_type === 'call') {
-      const isCallVideo = msg.code_language === 'video';
-      const status = msg.call_status || 'completed';
-      let callTitle = '';
-      let callSubtitle = '';
-
-      if (status === 'completed') {
-        callTitle = isMe 
-          ? (isCallVideo ? "Cuộc gọi video đi" : "Cuộc gọi thoại đi")
-          : (isCallVideo ? "Cuộc gọi video đến" : "Cuộc gọi thoại đến");
-        callSubtitle = msg.formatted_duration ? `Thời gian: ${msg.formatted_duration}` : (msg.content || 'Đã kết nối');
-      } else if (status === 'missed') {
-        callTitle = isMe ? "Cuộc gọi không nhấc máy" : "Cuộc gọi nhỡ";
-        callSubtitle = isMe ? "Đối phương không trả lời" : `Bạn đã bỏ lỡ cuộc gọi ${isCallVideo ? 'video' : 'thoại'}`;
-      } else if (status === 'rejected') {
-        callTitle = isMe ? "Cuộc gọi bị từ chối" : "Đã từ chối cuộc gọi";
-        callSubtitle = "Máy bận";
-      } else {
-        callTitle = isCallVideo ? "Cuộc gọi video" : "Cuộc gọi thoại";
-        callSubtitle = msg.content || "Đã kết thúc";
-      }
-
-      const iconSvg = isCallVideo
-        ? `<svg viewBox="0 0 24 24"><path d="M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z"/></svg>`
-        : `<svg viewBox="0 0 24 24"><path d="M20.01 15.38c-1.23 0-2.42-.2-3.53-.56-.35-.12-.74-.03-1.01.24l-1.57 1.97c-2.83-1.35-5.48-3.9-6.89-6.83l1.95-1.66c.27-.28.35-.67.24-1.02-.37-1.11-.56-2.3-.56-3.53 0-.54-.45-.99-.99-.99H4.19C3.65 3 3 3.24 3 3.99 3 13.28 10.73 21 20.01 21c.71 0 .99-.63.99-1.18v-3.45c0-.54-.45-.99-.99-.99z"/></svg>`;
-
-      bodyHtml = `
-        <div class="msg-call-card ${status === 'missed' ? 'is-missed' : ''}">
-          <div class="call-card-icon-box ${status === 'missed' ? 'missed' : (isMe ? 'outgoing' : 'incoming')}">
-            ${iconSvg}
-          </div>
-          <div class="call-card-info">
-            <div class="call-card-title">${escapeHtml(callTitle)}</div>
-            <div class="call-card-subtitle">${escapeHtml(callSubtitle)}</div>
-          </div>
-          <button class="call-card-retry-btn" onclick="startWebRTCCall('${isCallVideo ? 'video' : 'voice'}')" title="Gọi lại">
-            Gọi lại
-          </button>
-        </div>
-      `;
-    } else {
-      bodyHtml = `<div>${escapeHtml(msg.content)}</div>`;
-    }
-
-    // Quoted reply card if replying to a message
-    let quoteHtml = '';
-    if (msg.reply_to_details && !isRecalled) {
-      const qSender = escapeHtml(msg.reply_to_details.sender_name || 'Người dùng');
-      let qSnippet = msg.reply_to_details.content || '';
-      if (msg.reply_to_details.message_type === 'image') qSnippet = '[Hình ảnh]';
-      else if (msg.reply_to_details.message_type === 'file') qSnippet = '[Tệp tin]';
-      else if (msg.reply_to_details.message_type === 'audio') qSnippet = '[Tin nhắn thoại]';
-      else if (msg.reply_to_details.message_type === 'code') qSnippet = '[Đoạn mã code]';
-
-      quoteHtml = `
-        <div class="msg-quote-card" onclick="scrollToMessage(${msg.reply_to_details.id})" title="Nhấp để cuộn tới tin nhắn được trích dẫn">
-          <div class="quote-body">
-            <div class="quote-sender">${qSender}</div>
-            <div class="quote-snippet">${escapeHtml(qSnippet)}</div>
-          </div>
-        </div>
-      `;
-    }
-
-    // Reaction pills underneath the bubble
-    let reactionsHtml = '';
-    if (msg.reactions && msg.reactions.length > 0) {
-      const currentUsername = state.currentUser ? state.currentUser.username : '';
-      const pills = msg.reactions.map(r => {
-        const isMine = r.users && r.users.includes(currentUsername);
-        const usersTooltip = escapeHtml(r.users.join(', '));
-        return `
-          <span class="reaction-pill ${isMine ? 'reacted-by-me' : ''}" 
-                title="${usersTooltip}" 
-                onclick="toggleReaction(${msg.id}, '${r.emoji}')">
-            ${r.emoji} <span class="react-count">${r.count}</span>
-          </span>
-        `;
-      }).join('');
-      reactionsHtml = `<div class="msg-reactions-row">${pills}</div>`;
-    }
-
-    // Floating actions toolbar on message hover
-    const actionsToolbarHtml = `
-      <div class="msg-actions-toolbar">
-        <div class="quick-reactions">
-          <button type="button" class="react-btn" onclick="toggleReaction(${msg.id}, '❤️')" title="Yêu thích">❤️</button>
-          <button type="button" class="react-btn" onclick="toggleReaction(${msg.id}, '👍')" title="Thích">👍</button>
-          <button type="button" class="react-btn" onclick="toggleReaction(${msg.id}, '😂')" title="Haha">😂</button>
-          <button type="button" class="react-btn" onclick="toggleReaction(${msg.id}, '😮')" title="Wow">😮</button>
-          <button type="button" class="react-btn" onclick="toggleReaction(${msg.id}, '😢')" title="Buồn">😢</button>
-          <button type="button" class="react-btn" onclick="toggleReaction(${msg.id}, '😡')" title="Phẫn nộ">😡</button>
-        </div>
-        <div class="action-divider"></div>
-        <button type="button" class="msg-action-icon-btn" onclick="startReplyMessage(${msg.id})" title="Trả lời">
-          <svg viewBox="0 0 24 24"><path d="M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11z"/></svg>
-        </button>
-        <button type="button" class="msg-action-icon-btn" onclick="pinConversationMessage(${msg.id})" title="Ghim tin nhắn">
-          <svg viewBox="0 0 24 24"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>
-        </button>
-        <div class="msg-more-dropdown-container">
-          <button type="button" class="msg-action-icon-btn btn-more" onclick="toggleMsgMoreMenu(event, ${msg.id})" title="Thao tác khác">
-            <svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>
-          </button>
-          <div class="msg-more-menu" id="msgMoreMenu_${msg.id}">
-            <div class="msg-more-item" onclick="openForwardModal(${msg.id})"><span>↗️ Chuyển tiếp</span></div>
-            ${isMe && !isRecalled ? `<div class="msg-more-item text-danger" onclick="recallMessage(${msg.id})"><span>🚫 Thu hồi</span></div>` : ''}
-            <div class="msg-more-item" onclick="deleteMessageForMe(${msg.id})"><span>🗑️ Xóa ở phía tôi</span></div>
-            <div class="msg-more-item" onclick="copyMessageContent(${msg.id})"><span>📋 Sao chép tin nhắn</span></div>
-          </div>
-        </div>
-      </div>
-    `;
-
-    // Compute delivery & read receipt status
-    let statusHtml = '';
-    if (isMe && !isRecalled) {
-      const members = state.currentConversation?.members || [];
-      const otherMembers = members.filter(m => m.id !== (state.currentUser ? state.currentUser.id : null));
-
-      if (state.currentConversation?.is_group) {
-        const readers = otherMembers.filter(m => (m.last_read_message_id || 0) >= msg.id);
-        if (readers.length > 0) {
-          const names = readers.map(r => r.display_name).join(', ');
-          const avatarImgs = readers.slice(0, 3).map(r => `<img src="${r.avatar_url}" title="${escapeHtml(r.display_name)} đã xem" />`).join('');
-          const moreCount = readers.length > 3 ? `<span style="font-size:10px; margin-left:2px; font-weight:700;">+${readers.length - 3}</span>` : '';
-          statusHtml = `
-            <div class="msg-status-indicator seen" title="${escapeHtml(names)} đã xem">
-              <span class="msg-status-text">Đã xem</span>
-              <div class="seen-avatars-cluster">${avatarImgs}${moreCount}</div>
-            </div>
-          `;
-        } else {
-          statusHtml = `
-            <div class="msg-status-indicator delivered" title="Đã nhận">
-              <span class="msg-status-text">Đã nhận</span>
-              <span>✓✓</span>
-            </div>
-          `;
-        }
-      } else {
-        const other = otherMembers[0];
-        if (other && (other.last_read_message_id || 0) >= msg.id) {
-          statusHtml = `
-            <div class="msg-status-indicator seen" title="${escapeHtml(other.display_name)} đã xem">
-              <span class="msg-status-text">Đã xem</span>
-              <img class="seen-mini-avatar" src="${other.avatar_url}" alt="${escapeHtml(other.display_name)}">
-            </div>
-          `;
-        } else {
-          statusHtml = `
-            <div class="msg-status-indicator delivered" title="Đã nhận">
-              <span class="msg-status-text">Đã nhận</span>
-              <span>✓✓</span>
-            </div>
-          `;
-        }
-      }
-    }
-
-    row.innerHTML = `
-      ${actionsToolbarHtml}
-      <img class="msg-avatar" src="${msg.sender_avatar}" alt="${escapeHtml(msg.sender_name)}">
-      <div class="msg-content-wrapper">
-        <span class="msg-sender-name">${escapeHtml(msg.sender_name)}</span>
-        <div class="msg-bubble">
-          ${quoteHtml}
-          ${bodyHtml}
-          <div class="msg-meta-row">
-            <span>${msg.formatted_time || ''}</span>
-            ${statusHtml}
-          </div>
-        </div>
-        ${reactionsHtml}
-      </div>
-    `;
-
-    timeline.appendChild(row);
+    fragment.appendChild(buildMessageRowElement(msg));
   });
+
+  timeline.innerHTML = '';
+  timeline.appendChild(fragment);
+  requestAnimationFrame(() => timeline.classList.remove('no-row-anim'));
 }
 
 // --------------------------------------------------------------------------
@@ -1334,6 +1659,7 @@ function startReplyMessage(msgId) {
     else if (msg.message_type === 'file') snippet = `[Tệp tin] ${msg.attachment_name || ''}`;
     else if (msg.message_type === 'audio') snippet = '[Tin nhắn thoại]';
     else if (msg.message_type === 'code') snippet = `[Đoạn mã ${msg.code_language || 'Code'}]`;
+    else if (msg.message_type === 'location') snippet = `[Vị trí] ${msg.location_address || msg.content || ''}`;
     snippetSpan.innerText = snippet;
     bar.style.display = 'flex';
   }
@@ -1385,26 +1711,34 @@ function triggerFloatingReaction(msgId, emoji) {
 }
 
 // Mark as read (Read receipts)
+const lastMarkedReadMap = {};
 function sendMarkRead(messageId) {
   if (!messageId || !state.currentConversationId) return;
+  const convId = state.currentConversationId;
+  const numId = parseInt(messageId);
+  if (numId && lastMarkedReadMap[convId] && lastMarkedReadMap[convId] >= numId) {
+    return; // Đã đánh dấu xem tin nhắn này rồi, tránh gửi lặp lại
+  }
+  if (numId) lastMarkedReadMap[convId] = numId;
 
   // Send via WebSocket (0ms)
   if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
     state.chatSocket.send(JSON.stringify({
       type: 'mark_read',
-      last_message_id: messageId
+      conversation_id: state.currentConversationId,
+      last_message_id: numId || messageId
     }));
+  } else {
+    // Chỉ fallback gọi API HTTP khi WebSocket chưa kết nối
+    fetch(`/api/conversations/${state.currentConversationId}/mark_read/`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRFToken': getCookie('csrftoken')
+      },
+      body: JSON.stringify({ last_message_id: numId || messageId })
+    }).catch(() => {});
   }
-
-  // Also call API
-  fetch(`/api/conversations/${state.currentConversationId}/mark_read/`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-CSRFToken': getCookie('csrftoken')
-    },
-    body: JSON.stringify({ last_message_id: messageId })
-  }).catch(() => {});
 }
 
 // Update read statuses in timeline dynamically
@@ -1464,28 +1798,68 @@ function updateTimelineReadStatuses() {
 
 async function toggleReaction(msgId, emoji) {
   if (!state.currentConversationId) return;
-  triggerFloatingReaction(msgId, emoji);
-  try {
-    const res = await fetch(`/api/messages/${msgId}/react/`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-CSRFToken': getCookie('csrftoken'),
-      },
-      body: JSON.stringify({ emoji: emoji })
-    });
-    const data = await res.json();
-    if (res.ok) {
-      const msg = state.messages.find(m => m.id === msgId);
-      if (msg) {
-        msg.reactions = data.reactions;
-        renderTimeline();
+
+  // Tìm ID thực tế nếu là tin nhắn có temp_id
+  const targetMsg = state.messages.find(m => m.id === msgId || m.temp_id === msgId || parseInt(m.id) === parseInt(msgId));
+  const effectiveId = (targetMsg && targetMsg.id && targetMsg.id < 1000000000000) ? targetMsg.id : msgId;
+
+  triggerFloatingReaction(effectiveId, emoji);
+
+  // ✨ Hiển thị ngay biểu tượng cảm xúc dưới tin nhắn (0ms Optimistic UI)
+  if (targetMsg) {
+    if (!targetMsg.reactions) targetMsg.reactions = [];
+    const currentUsername = state.currentUser ? state.currentUser.username : '';
+    let rObj = targetMsg.reactions.find(r => r.emoji === emoji);
+    if (rObj) {
+      if (rObj.users && rObj.users.includes(currentUsername)) {
+        rObj.users = rObj.users.filter(u => u !== currentUsername);
+        rObj.count = rObj.users.length;
+        if (rObj.count === 0) {
+          targetMsg.reactions = targetMsg.reactions.filter(r => r.emoji !== emoji);
+        }
+      } else {
+        if (!rObj.users) rObj.users = [];
+        rObj.users.push(currentUsername);
+        rObj.count = rObj.users.length;
       }
     } else {
-      showToast(data.error || 'Lỗi khi thả biểu cảm!');
+      targetMsg.reactions.push({
+        emoji: emoji,
+        count: 1,
+        users: [currentUsername],
+        has_reacted: true
+      });
     }
-  } catch (err) {
-    console.error("Lỗi thả cảm xúc:", err);
+    updateMessageRowReactions(targetMsg);
+  }
+
+  // Gửi duy nhất 1 kênh: Nếu WebSocket đang mở -> gửi qua Socket TCP.
+  // Tuyệt đối không gửi trùng lặp cả Socket lẫn HTTP fetch để tránh bị bật rồi tắt lại!
+  if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
+    state.chatSocket.send(JSON.stringify({
+      type: 'REACTION',
+      message_id: effectiveId,
+      emoji: emoji,
+      conversation_id: state.currentConversationId
+    }));
+  } else {
+    try {
+      const res = await fetch(`/api/messages/${effectiveId}/react/`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRFToken': getCookie('csrftoken'),
+        },
+        body: JSON.stringify({ emoji: emoji, conversation_id: state.currentConversationId })
+      });
+      const data = await res.json();
+      if (res.ok && data.reactions && targetMsg) {
+        targetMsg.reactions = data.reactions;
+        updateMessageRowReactions(targetMsg);
+      }
+    } catch (err) {
+      console.error("Lỗi thả cảm xúc HTTP:", err);
+    }
   }
 }
 
@@ -1493,13 +1867,24 @@ async function recallMessage(msgId) {
   if (!confirm("Bạn có chắc chắn muốn thu hồi tin nhắn này? Tin nhắn sẽ được thu hồi với tất cả thành viên trong cuộc trò chuyện.")) {
     return;
   }
+
+  // Gửi thông điệp thu hồi qua Socket TCP
+  if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
+    state.chatSocket.send(JSON.stringify({
+      type: 'RECALL',
+      message_id: msgId,
+      conversation_id: state.currentConversationId
+    }));
+  }
+
   try {
     const res = await fetch(`/api/messages/${msgId}/recall/`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-CSRFToken': getCookie('csrftoken'),
-      }
+      },
+      body: JSON.stringify({ conversation_id: state.currentConversationId })
     });
     const data = await res.json();
     if (res.ok) {
@@ -1507,12 +1892,12 @@ async function recallMessage(msgId) {
       if (msg) {
         msg.is_recalled = true;
         msg.content = 'Tin nhắn đã được thu hồi';
+        updateMessageRowRecalled(msg);
       }
       if (state.currentConversation?.pinned_message?.id === msgId) {
         state.currentConversation.pinned_message.snippet = 'Tin nhắn đã được thu hồi';
         updatePinnedMessageBanner(state.currentConversation.pinned_message);
       }
-      renderTimeline();
       showToast(data.message || 'Đã thu hồi tin nhắn thành công!');
     } else {
       showToast(data.error || 'Không thể thu hồi tin nhắn này!');
@@ -1537,7 +1922,9 @@ async function deleteMessageForMe(msgId) {
     const data = await res.json();
     if (res.ok) {
       state.messages = state.messages.filter(m => m.id !== msgId);
-      renderTimeline();
+      const row = document.querySelector(`.message-row[data-msg-id="${msgId}"]`);
+      if (row) row.remove();
+      if (state.messages.length === 0) renderTimeline();
       showToast(data.message || 'Đã xóa tin nhắn ở phía bạn.');
     } else {
       showToast(data.error || 'Không thể xóa tin nhắn!');
@@ -1636,11 +2023,43 @@ function copyMessageContent(msgId) {
   }
 }
 
-function scrollChatToBottom() {
+let _loadConvTimer = null;
+function scheduleLoadConversations() {
+  if (_loadConvTimer) clearTimeout(_loadConvTimer);
+  _loadConvTimer = setTimeout(() => {
+    _loadConvTimer = null;
+    loadConversations();
+  }, 150);
+}
+
+let _mediaScrollRaf = null;
+function onTimelineMediaLoaded() {
   const timeline = document.getElementById('chatTimeline');
-  if (timeline) {
+  if (!timeline) return;
+  const distFromBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight;
+  if (distFromBottom > 320) return;
+  if (_mediaScrollRaf) return;
+  _mediaScrollRaf = requestAnimationFrame(() => {
+    _mediaScrollRaf = null;
+    timeline.scrollTop = timeline.scrollHeight;
+  });
+}
+
+function scrollChatToBottom(smooth = false) {
+  const timeline = document.getElementById('chatTimeline');
+  if (!timeline) return;
+
+  if (smooth) {
+    timeline.scrollTo({ top: timeline.scrollHeight, behavior: 'smooth' });
+  } else {
     timeline.scrollTop = timeline.scrollHeight;
   }
+  requestAnimationFrame(() => {
+    timeline.scrollTop = timeline.scrollHeight;
+  });
+  setTimeout(() => {
+    timeline.scrollTop = timeline.scrollHeight;
+  }, 60);
 }
 
 function copyCode(btn) {
@@ -1667,9 +2086,13 @@ function togglePlayAudio(btn, url) {
   let audio = btn._audioInstance;
   const bars = btn.closest('.msg-audio-card')?.querySelectorAll('.wave-bar') || [];
 
-  if (!audio) {
+  if (!audio || btn._audioUrl !== url) {
+    if (audio) {
+      try { audio.pause(); } catch (e) {}
+    }
     audio = new Audio(url);
     btn._audioInstance = audio;
+    btn._audioUrl = url;
     audio.onended = () => {
       btn.innerHTML = '▶';
       bars.forEach(b => b.classList.remove('active'));
@@ -1677,7 +2100,12 @@ function togglePlayAudio(btn, url) {
   }
 
   if (audio.paused) {
-    audio.play();
+    audio.play().catch(err => {
+      console.warn("Lỗi phát âm thanh:", err);
+      showToast("Không thể phát tệp ghi âm này!");
+      btn.innerHTML = '▶';
+      bars.forEach(b => b.classList.remove('active'));
+    });
     btn.innerHTML = '⏸';
     bars.forEach(b => b.classList.add('active'));
   } else {
@@ -1691,9 +2119,87 @@ function togglePlayAudio(btn, url) {
 // 4. SENDING MESSAGES (Text, Image, Audio, Code)
 // ==============================================================================
 
+function handleSelectedImageForPreview(file) {
+  if (!file) return;
+  state.pendingAttachedImage = file;
+  const bar = document.getElementById('chatAttachmentPreviewBar');
+  const thumb = document.getElementById('attachedImagePreviewThumb');
+  const thumbVid = document.getElementById('attachedVideoPreviewThumb');
+  const nameEl = document.getElementById('attachedImageName');
+  const sizeEl = document.getElementById('attachedImageSize');
+  const input = document.getElementById('chatInputText');
+
+  const isVideo = (file.type && file.type.startsWith('video/')) || 
+    ['.mp4', '.mov', '.mkv', '.avi', '.webm', '.flv', '.wmv'].some(ext => file.name.toLowerCase().endsWith(ext));
+
+  if (isVideo) {
+    if (thumb) thumb.style.display = 'none';
+    if (thumbVid) {
+      thumbVid.src = URL.createObjectURL(file);
+      thumbVid.style.display = 'block';
+    }
+  } else {
+    if (thumbVid) {
+      thumbVid.style.display = 'none';
+      thumbVid.src = '';
+    }
+    if (thumb) {
+      thumb.src = URL.createObjectURL(file);
+      thumb.style.display = 'block';
+    }
+  }
+
+  if (nameEl) nameEl.innerText = file.name;
+  if (sizeEl) sizeEl.innerText = `${(file.size / 1024).toFixed(1)} KB`;
+  if (bar) bar.style.display = 'flex';
+
+  if (input) {
+    input.placeholder = isVideo ? "Nhập chú thích cho video và nhấn Enter để gửi..." : "Nhập tin nhắn kèm theo ảnh và nhấn Enter để gửi...";
+    input.focus();
+  }
+}
+
+function clearAttachedImagePreview() {
+  state.pendingAttachedImage = null;
+  const bar = document.getElementById('chatAttachmentPreviewBar');
+  const thumb = document.getElementById('attachedImagePreviewThumb');
+  const thumbVid = document.getElementById('attachedVideoPreviewThumb');
+  const input = document.getElementById('chatInputText');
+  if (thumbVid) {
+    thumbVid.src = '';
+    thumbVid.style.display = 'none';
+  }
+  if (thumb) thumb.style.display = 'block';
+  if (bar) bar.style.display = 'none';
+  if (input) {
+    const convTitle = state.currentConversation?.title || state.currentConversation?.name || 'hội thoại';
+    input.placeholder = `Nhập @, tin nhắn tới ${convTitle}`;
+  }
+}
+
 async function sendTextMessage() {
   const input = document.getElementById('chatInputText');
-  const content = input?.value.trim();
+  const content = input?.value.trim() || '';
+
+  // 1. Nếu có tệp ảnh hoặc video đang đính kèm chờ gửi -> gửi kèm nội dung tin nhắn (Caption)
+  if (state.pendingAttachedImage) {
+    const file = state.pendingAttachedImage;
+    clearAttachedImagePreview();
+    input.value = '';
+    input.style.height = 'auto';
+
+    const isVideo = (file.type && file.type.startsWith('video/')) || 
+      ['.mp4', '.mov', '.mkv', '.avi', '.webm', '.flv', '.wmv'].some(ext => file.name.toLowerCase().endsWith(ext));
+
+    if (isVideo) {
+      await uploadVideoMessage(file, content);
+    } else {
+      await uploadImageMessage(file, content);
+    }
+    return;
+  }
+
+  // 2. Gửi tin nhắn văn bản thông thường
   if (!content || !state.currentConversationId) return;
 
   input.value = '';
@@ -1708,15 +2214,40 @@ async function sendTextMessage() {
     state.chatSocket.send(JSON.stringify({ type: 'typing', is_typing: false }));
   }
 
-  // Ưu tiên gửi trực tiếp qua WebSocket (độ trễ 0ms)
-  if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
-    state.chatSocket.send(JSON.stringify({
-      type: 'chat_message',
-      content: content,
-      reply_to_id: replyToId,
-      message_type: 'text'
-    }));
-    return;
+  // ✨ OPTIMISTIC UI: Hiện tin nhắn + icon ngay tức thì trên màn hình (0ms latency, qua luôn không cần chờ)
+  const now = new Date();
+  const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const tempMsgId = Date.now();
+  const optimisticMsg = {
+    id: tempMsgId,
+    temp_id: tempMsgId,
+    conversation_id: state.currentConversationId,
+    sender_id: state.currentUser?.id || 0,
+    sender_name: state.currentUser?.display_name || state.currentUser?.username || 'Tôi',
+    sender_avatar: state.currentUser?.avatar_url || '',
+    is_me: true,
+    message_type: 'text',
+    content: content,
+    is_encrypted: true,
+    formatted_time: timeStr,
+    timestamp: timeStr,
+    created_at: now.toISOString(),
+    is_recalled: false,
+    reactions: []
+  };
+
+  state.messages.push(optimisticMsg);
+  state.lastMessageId = tempMsgId;
+  appendMessageToTimeline(optimisticMsg);
+  scrollChatToBottom();
+  playNotificationSound();
+
+  // Cập nhật xem trước trong danh sách hội thoại bên trái ngay lập tức
+  const currentConv = state.conversations.find(c => c.id === state.currentConversationId);
+  if (currentConv) {
+    currentConv.last_message = { preview: content, type: 'text', time_ago: timeStr };
+    currentConv.time_label = timeStr;
+    renderConversationsList();
   }
 
   try {
@@ -1732,36 +2263,61 @@ async function sendTextMessage() {
         reply_to_id: replyToId
       })
     });
-    const newMsg = await res.json();
-    if (res.ok) {
-      state.messages.push(newMsg);
-      state.lastMessageId = newMsg.id;
-      renderTimeline();
-      scrollChatToBottom();
-      playNotificationSound();
-      loadConversations();
-    } else {
-      showToast(newMsg.error || "Gửi tin nhắn thất bại!");
+    const result = await res.json();
+    if (!res.ok) {
+      showToast(result.error || "Gửi tin nhắn thất bại!");
+    } else if (result.id) {
+      optimisticMsg.id = result.id;
     }
   } catch (err) {
     console.error("Lỗi gửi tin nhắn:", err);
   }
 }
 
-async function uploadImageMessage(file) {
+async function uploadImageMessage(file, captionText = '') {
   if (!file || !state.currentConversationId) return;
+
+  const now = new Date();
+  const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const tempMsgId = Date.now();
+  const localBlobUrl = URL.createObjectURL(file);
+  const optimisticMsg = {
+    id: tempMsgId,
+    temp_id: tempMsgId,
+    conversation_id: state.currentConversationId,
+    sender_id: state.currentUser?.id || 0,
+    sender_name: state.currentUser?.display_name || state.currentUser?.username || 'Tôi',
+    sender_avatar: state.currentUser?.avatar_url || '',
+    is_me: true,
+    message_type: 'image',
+    content: captionText.trim(),
+    attachment_url: localBlobUrl,
+    attachment_name: file.name,
+    formatted_time: timeStr,
+    timestamp: timeStr,
+    created_at: now.toISOString(),
+    is_recalled: false,
+    reactions: []
+  };
+
+  state.messages.push(optimisticMsg);
+  state.lastMessageId = tempMsgId;
+  appendMessageToTimeline(optimisticMsg);
+  scrollChatToBottom();
+  playNotificationSound();
 
   const formData = new FormData();
   formData.append('message_type', 'image');
   formData.append('attachment', file);
-  formData.append('content', file.name);
+  formData.append('file', file);
+  formData.append('content', captionText.trim());
 
   if (state.replyingTo) {
     formData.append('reply_to_id', state.replyingTo.id);
     cancelReply();
   }
 
-  showToast("Đang tải ảnh lên...");
+  showToast("Đang gửi hình ảnh...");
   try {
     const res = await fetch(`/api/conversations/${state.currentConversationId}/send/`, {
       method: 'POST',
@@ -1770,25 +2326,93 @@ async function uploadImageMessage(file) {
     });
     const newMsg = await res.json();
     if (res.ok) {
-      state.messages.push(newMsg);
-      state.lastMessageId = newMsg.id;
-      renderTimeline();
-      scrollChatToBottom();
-      playNotificationSound();
-      loadConversations();
       showToast("Đã gửi ảnh thành công!");
+    } else {
+      showToast(newMsg.error || "Gửi ảnh thất bại!");
     }
   } catch (err) {
     showToast("Lỗi gửi tệp ảnh!");
   }
 }
 
+async function uploadVideoMessage(file, captionText = '') {
+  if (!file || !state.currentConversationId) return;
+
+  const now = new Date();
+  const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const tempMsgId = Date.now();
+  const localBlobUrl = URL.createObjectURL(file);
+  const optimisticMsg = {
+    id: tempMsgId,
+    temp_id: tempMsgId,
+    conversation_id: state.currentConversationId,
+    sender_id: state.currentUser?.id || 0,
+    sender_name: state.currentUser?.display_name || state.currentUser?.username || 'Tôi',
+    sender_avatar: state.currentUser?.avatar_url || '',
+    is_me: true,
+    message_type: 'video',
+    content: captionText.trim(),
+    attachment_url: localBlobUrl,
+    attachment_name: file.name,
+    formatted_time: timeStr,
+    timestamp: timeStr,
+    created_at: now.toISOString(),
+    is_recalled: false,
+    reactions: []
+  };
+
+  state.messages.push(optimisticMsg);
+  state.lastMessageId = tempMsgId;
+  appendMessageToTimeline(optimisticMsg);
+  scrollChatToBottom();
+  playNotificationSound();
+
+  const formData = new FormData();
+  formData.append('message_type', 'video');
+  formData.append('attachment', file);
+  formData.append('file', file);
+  formData.append('content', captionText.trim());
+
+  if (state.replyingTo) {
+    formData.append('reply_to_id', state.replyingTo.id);
+    cancelReply();
+  }
+
+  showToast("Đang gửi video...");
+  try {
+    const res = await fetch(`/api/conversations/${state.currentConversationId}/send/`, {
+      method: 'POST',
+      headers: { 'X-CSRFToken': getCookie('csrftoken') },
+      body: formData
+    });
+    const newMsg = await res.json();
+    if (res.ok) {
+      showToast("Đã gửi video thành công!");
+    } else {
+      showToast(newMsg.error || "Gửi video thất bại!");
+    }
+  } catch (err) {
+    showToast("Lỗi gửi tệp video!");
+  }
+}
+
 async function uploadDocFile(file) {
   if (!file || !state.currentConversationId) return;
+
+  const isImg = (file.type && file.type.startsWith('image/')) ||
+    ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].some(ext => file.name.toLowerCase().endsWith(ext));
+  const isVideo = (file.type && file.type.startsWith('video/')) || 
+    ['.mp4', '.mov', '.mkv', '.avi', '.webm', '.flv', '.wmv'].some(ext => file.name.toLowerCase().endsWith(ext));
+
+  if (isImg || isVideo) {
+    handleSelectedImageForPreview(file);
+    return;
+  }
 
   const formData = new FormData();
   formData.append('message_type', 'file');
   formData.append('attachment', file);
+  formData.append('file', file);
   formData.append('content', file.name);
 
   if (state.replyingTo) {
@@ -1805,16 +2429,12 @@ async function uploadDocFile(file) {
     });
     const newMsg = await res.json();
     if (res.ok) {
-      state.messages.push(newMsg);
-      state.lastMessageId = newMsg.id;
-      renderTimeline();
-      scrollChatToBottom();
-      playNotificationSound();
-      loadConversations();
       showToast("Đã gửi tệp tin thành công!");
+    } else {
+      showToast(newMsg.error || "Gửi tệp thất bại!");
     }
   } catch (err) {
-    showToast("Lỗi gửi tệp!");
+    showToast("Lỗi gửi tệp tin!");
   }
 }
 
@@ -1846,14 +2466,16 @@ async function sendCodeSnippet() {
     });
     const newMsg = await res.json();
     if (res.ok) {
-      state.messages.push(newMsg);
-      state.lastMessageId = newMsg.id;
-      renderTimeline();
-      scrollChatToBottom();
+      if (newMsg && newMsg.id) {
+        state.messages.push(newMsg);
+        state.lastMessageId = newMsg.id;
+        appendMessageToTimeline(newMsg);
+        scrollChatToBottom();
+      }
       closeModal('codeSnippetModal');
       document.getElementById('codeSnippetText').value = '';
       playNotificationSound();
-      loadConversations();
+      scheduleLoadConversations();
       showToast("Đã gửi đoạn mã thành công!");
     }
   } catch (err) {
@@ -1862,98 +2484,436 @@ async function sendCodeSnippet() {
 }
 
 // ==============================================================================
-// 5. VOICE NOTE AUDIO RECORDING (MediaRecorder)
+// 4B. LOCATION SHARING (GPS / OpenStreetMap Mini Map)
 // ==============================================================================
+
+function openLocationModal() {
+  if (!state.currentConversationId) {
+    showToast("Vui lòng chọn một cuộc trò chuyện để chia sẻ vị trí!");
+    return;
+  }
+  openModal('locationModal');
+  const lat = parseFloat(document.getElementById('locationLatInput')?.value || 15.9753);
+  const lng = parseFloat(document.getElementById('locationLngInput')?.value || 108.2524);
+  updateLocationPreviewMap(lat, lng);
+}
+
+function updateLocationPreviewMap(lat, lng) {
+  const mapIframe = document.getElementById('locationPreviewMap');
+  if (mapIframe) {
+    const latF = parseFloat(lat);
+    const lngF = parseFloat(lng);
+    const osmBbox = `${(lngF - 0.008).toFixed(4)}%2C${(latF - 0.006).toFixed(4)}%2C${(lngF + 0.008).toFixed(4)}%2C${(latF + 0.006).toFixed(4)}`;
+    mapIframe.src = `https://www.openstreetmap.org/export/embed.html?bbox=${osmBbox}&layer=mapnik&marker=${latF}%2C${lngF}`;
+  }
+}
+
+function selectPresetLocation(name, lat, lng) {
+  const addrInput = document.getElementById('locationAddressInput');
+  const latInput = document.getElementById('locationLatInput');
+  const lngInput = document.getElementById('locationLngInput');
+  const statusEl = document.getElementById('gpsStatusText');
+
+  if (addrInput) addrInput.value = name;
+  if (latInput) latInput.value = parseFloat(lat).toFixed(6);
+  if (lngInput) lngInput.value = parseFloat(lng).toFixed(6);
+  if (statusEl) statusEl.innerText = `Đã chọn: ${name}`;
+
+  // Update chip active classes
+  const chips = document.querySelectorAll('.loc-chip');
+  chips.forEach(c => {
+    if (c.innerText.includes(name.split(',')[0].slice(0, 8))) {
+      c.classList.add('active');
+    } else {
+      c.classList.remove('active');
+    }
+  });
+
+  updateLocationPreviewMap(lat, lng);
+}
+
+function getCurrentGPSLocation() {
+  const statusEl = document.getElementById('gpsStatusText');
+  if (!navigator.geolocation) {
+    if (statusEl) statusEl.innerText = 'Trình duyệt không hỗ trợ Geolocation.';
+    showToast('Trình duyệt của bạn không hỗ trợ định vị GPS!');
+    return;
+  }
+
+  if (statusEl) statusEl.innerText = 'Đang dò tìm tọa độ GPS...';
+  navigator.geolocation.getCurrentPosition(
+    (position) => {
+      const lat = position.coords.latitude;
+      const lng = position.coords.longitude;
+      const latInput = document.getElementById('locationLatInput');
+      const lngInput = document.getElementById('locationLngInput');
+      const addrInput = document.getElementById('locationAddressInput');
+
+      if (latInput) latInput.value = lat.toFixed(6);
+      if (lngInput) lngInput.value = lng.toFixed(6);
+      if (addrInput) addrInput.value = `Vị trí GPS của tôi (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
+      if (statusEl) statusEl.innerText = `Đã lấy tọa độ GPS thành công (±${Math.round(position.coords.accuracy || 10)}m)`;
+
+      // Deselect preset chips
+      document.querySelectorAll('.loc-chip').forEach(c => c.classList.remove('active'));
+
+      updateLocationPreviewMap(lat, lng);
+      showToast('Đã xác định tọa độ GPS thành công!');
+    },
+    (err) => {
+      console.warn("GPS error:", err);
+      let errMsg = "Không thể lấy vị trí GPS (vui lòng cấp quyền hoặc chọn địa điểm mẫu).";
+      if (err.code === 1) errMsg = "Bạn đã từ chối quyền truy cập vị trí!";
+      else if (err.code === 2) errMsg = "Không thể xác định vị trí vệ tinh GPS!";
+      else if (err.code === 3) errMsg = "Quá thời gian lấy tọa độ GPS!";
+      if (statusEl) statusEl.innerText = errMsg;
+      showToast(errMsg);
+    },
+    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+  );
+}
+
+async function sendLocationMessage() {
+  if (!state.currentConversationId) {
+    showToast("Vui lòng chọn cuộc trò chuyện trước khi gửi vị trí!");
+    return;
+  }
+
+  const addr = document.getElementById('locationAddressInput')?.value.trim() || 'Vị trí đã chia sẻ';
+  const latVal = document.getElementById('locationLatInput')?.value;
+  const lngVal = document.getElementById('locationLngInput')?.value;
+  const lat = parseFloat(latVal);
+  const lng = parseFloat(lngVal);
+
+  if (isNaN(lat) || isNaN(lng)) {
+    showToast("Tọa độ vĩ độ hoặc kinh độ không hợp lệ!");
+    return;
+  }
+
+  const replyToId = state.replyingTo ? state.replyingTo.id : null;
+  cancelReply();
+
+  try {
+    const res = await fetch(`/api/conversations/${state.currentConversationId}/send/`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRFToken': getCookie('csrftoken'),
+      },
+      body: JSON.stringify({
+        message_type: 'location',
+        content: addr,
+        location_address: addr,
+        latitude: lat,
+        longitude: lng,
+        reply_to_id: replyToId
+      })
+    });
+    const newMsg = await res.json();
+    if (res.ok) {
+      if (newMsg && newMsg.id) {
+        state.messages.push(newMsg);
+        state.lastMessageId = newMsg.id;
+        appendMessageToTimeline(newMsg);
+        scrollChatToBottom();
+      }
+      closeModal('locationModal');
+      playNotificationSound();
+      scheduleLoadConversations();
+      showToast("Đã chia sẻ vị trí thành công! 📍");
+    } else {
+      showToast(newMsg.error || "Gửi vị trí thất bại!");
+    }
+  } catch (err) {
+    console.error("Lỗi gửi vị trí:", err);
+    showToast("Lỗi kết nối khi gửi vị trí!");
+  }
+}
+
+// ==============================================================================
+// 5. VOICE NOTE AUDIO RECORDING (MediaRecorder + WebAudio WAV Fallback for Desktop)
+// ==============================================================================
+
+function _encodeWavBlob(floatBuffers, sampleRate) {
+  let totalLength = 0;
+  for (let i = 0; i < floatBuffers.length; i++) totalLength += floatBuffers[i].length;
+
+  // Giảm mẫu về 16kHz cho giọng nói rõ ràng mà kích thước nhỏ ~3 lần để gửi TCP tức thì
+  const targetRate = sampleRate > 20000 ? 16000 : sampleRate;
+  let samples;
+  if (targetRate !== sampleRate && totalLength > 0) {
+    const ratio = sampleRate / targetRate;
+    const newLen = Math.max(1, Math.floor(totalLength / ratio));
+    samples = new Float32Array(newLen);
+    // Nối thẳng thành 1 mảng phẳng trước khi nội suy
+    const flat = new Float32Array(totalLength);
+    let pos = 0;
+    for (let i = 0; i < floatBuffers.length; i++) {
+      flat.set(floatBuffers[i], pos);
+      pos += floatBuffers[i].length;
+    }
+    for (let i = 0; i < newLen; i++) {
+      const srcIdx = i * ratio;
+      const idx0 = Math.floor(srcIdx);
+      const idx1 = Math.min(idx0 + 1, totalLength - 1);
+      const frac = srcIdx - idx0;
+      samples[i] = flat[idx0] * (1 - frac) + flat[idx1] * frac;
+    }
+  } else {
+    samples = new Float32Array(totalLength);
+    let pos = 0;
+    for (let i = 0; i < floatBuffers.length; i++) {
+      samples.set(floatBuffers[i], pos);
+      pos += floatBuffers[i].length;
+    }
+  }
+
+  const pcmBuffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(pcmBuffer);
+
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++, offset += 2) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+function _cleanupVoiceCapture() {
+  try {
+    if (state.wavRecorder) {
+      state.wavRecorder.processor?.disconnect();
+      state.wavRecorder.source?.disconnect();
+      state.wavRecorder.gain?.disconnect();
+      state.wavRecorder.stream?.getTracks().forEach(t => t.stop());
+      state.wavRecorder.ctx?.close().catch(() => {});
+    }
+  } catch (e) {}
+  state.wavRecorder = null;
+}
 
 async function startVoiceRecording() {
   if (state.isRecording) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast("⚠️ Thiết bị chưa hỗ trợ truy cập Micro!", 5000);
+    return;
+  }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    state.mediaRecorder = new MediaRecorder(stream);
     state.audioChunks = [];
+    state.mediaRecorder = null;
+    state.wavRecorder = null;
 
-    state.mediaRecorder.ondataavailable = e => {
-      if (e.data.size > 0) state.audioChunks.push(e.data);
-    };
+    let useMediaRecorder = false;
+    if (typeof MediaRecorder !== 'undefined') {
+      try {
+        const mr = new MediaRecorder(stream);
+        mr.ondataavailable = e => {
+          if (e.data && e.data.size > 0) state.audioChunks.push(e.data);
+        };
+        mr.onstop = () => {
+          stream.getTracks().forEach(track => track.stop());
+        };
+        mr.start();
+        state.mediaRecorder = mr;
+        useMediaRecorder = true;
+      } catch (mrErr) {
+        // WebKit2GTK trên Linux Desktop không hỗ trợ MediaRecorder -> chuyển sang WebAudio WAV
+        useMediaRecorder = false;
+      }
+    }
 
-    state.mediaRecorder.onstop = async () => {
-      stream.getTracks().forEach(track => track.stop());
-    };
+    if (!useMediaRecorder) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const gain = ctx.createGain();
+      gain.gain.value = 0; // Tắt âm vọng ra loa khi đang thu
+      const pcmChunks = [];
+      processor.onaudioprocess = e => {
+        const input = e.inputBuffer.getChannelData(0);
+        pcmChunks.push(new Float32Array(input));
+      };
+      source.connect(processor);
+      processor.connect(gain);
+      gain.connect(ctx.destination);
+      state.wavRecorder = {
+        ctx,
+        stream,
+        source,
+        processor,
+        gain,
+        pcmChunks,
+        sampleRate: ctx.sampleRate || 44100
+      };
+    }
 
-    state.mediaRecorder.start();
     state.isRecording = true;
     state.recordStartTime = Date.now();
 
     const bar = document.getElementById('voiceRecordingBar');
     if (bar) bar.classList.add('active');
 
+    const timer = document.getElementById('recordTimer');
+    if (timer) timer.innerText = '00:00';
     state.recordTimerInterval = setInterval(() => {
       const elapsed = Math.floor((Date.now() - state.recordStartTime) / 1000);
       const mins = String(Math.floor(elapsed / 60)).padStart(2, '0');
       const secs = String(elapsed % 60).padStart(2, '0');
-      const timer = document.getElementById('recordTimer');
       if (timer) timer.innerText = `${mins}:${secs}`;
     }, 1000);
 
   } catch (err) {
-    showToast("Không thể truy cập Microphone! Vui lòng cấp quyền ghi âm.");
+    console.error("Lỗi mở Microphone:", err);
+    if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+      showToast("Không thể truy cập Microphone! Vui lòng cấp quyền ghi âm.");
+    } else if (err && err.name === 'NotFoundError') {
+      showToast("Không tìm thấy thiết bị Micro trên máy tính!");
+    } else {
+      showToast(`Lỗi ghi âm (${err?.name || 'Error'}): ${err?.message || 'Không thể mở Micro'}`);
+    }
   }
 }
 
 function cancelVoiceRecording() {
-  if (!state.isRecording || !state.mediaRecorder) return;
+  if (!state.isRecording) return;
   clearInterval(state.recordTimerInterval);
   state.isRecording = false;
-  state.mediaRecorder.stop();
+  if (state.mediaRecorder) {
+    try { state.mediaRecorder.stop(); } catch (e) {}
+    state.mediaRecorder = null;
+  }
+  _cleanupVoiceCapture();
   const bar = document.getElementById('voiceRecordingBar');
   if (bar) bar.classList.remove('active');
   showToast("Đã hủy ghi âm.");
 }
 
+async function _uploadRecordedAudioFile(file, durationSec = 0) {
+  if (!file || !state.currentConversationId) return;
+
+  // ✨ OPTIMISTIC UI: Hiện ngay đoạn ghi âm lên khung chat không cần chờ server/reload
+  const now = new Date();
+  const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const tempMsgId = Date.now();
+  const localBlobUrl = URL.createObjectURL(file);
+  const mins = Math.floor(durationSec / 60);
+  const secs = String(Math.max(1, durationSec % 60)).padStart(2, '0');
+  const formattedDur = `${mins}:${secs}`;
+
+  const optimisticMsg = {
+    id: tempMsgId,
+    temp_id: tempMsgId,
+    conversation_id: state.currentConversationId,
+    sender_id: state.currentUser?.id || 0,
+    sender_name: state.currentUser?.display_name || state.currentUser?.username || 'Tôi',
+    sender_avatar: state.currentUser?.avatar_url || '',
+    is_me: true,
+    message_type: 'audio',
+    content: 'Tin nhắn thoại ghi âm',
+    attachment_url: localBlobUrl,
+    attachment_name: file.name,
+    formatted_duration: formattedDur,
+    formatted_time: timeStr,
+    timestamp: timeStr,
+    created_at: now.toISOString(),
+    is_recalled: false,
+    reactions: []
+  };
+
+  state.messages.push(optimisticMsg);
+  state.lastMessageId = tempMsgId;
+  appendMessageToTimeline(optimisticMsg);
+  scrollChatToBottom();
+  playNotificationSound();
+
+  const currentConv = state.conversations.find(c => c.id === state.currentConversationId);
+  if (currentConv) {
+    currentConv.last_message = { preview: '🎙️ Tin nhắn thoại', type: 'audio', time_ago: timeStr };
+    currentConv.time_label = timeStr;
+    renderConversationsList();
+  }
+
+  const formData = new FormData();
+  formData.append('message_type', 'audio');
+  formData.append('attachment', file);
+  formData.append('file', file);
+  formData.append('content', 'Tin nhắn thoại ghi âm');
+
+  if (state.replyingTo) {
+    formData.append('reply_to_id', state.replyingTo.id);
+    cancelReply();
+  }
+
+  try {
+    const res = await fetch(`/api/conversations/${state.currentConversationId}/send/`, {
+      method: 'POST',
+      headers: { 'X-CSRFToken': getCookie('csrftoken') },
+      body: formData
+    });
+    const newMsg = await res.json();
+    if (res.ok) {
+      if (newMsg && newMsg.id) {
+        optimisticMsg.id = newMsg.id;
+      }
+      showToast("Đã gửi tin nhắn thoại thành công!");
+    } else {
+      showToast(newMsg?.error || "Gửi bản ghi âm thất bại!");
+    }
+  } catch (err) {
+    showToast("Lỗi khi gửi bản ghi âm!");
+  }
+}
+
 async function stopAndSendVoiceRecording() {
-  if (!state.isRecording || !state.mediaRecorder) return;
+  if (!state.isRecording) return;
   clearInterval(state.recordTimerInterval);
+  const elapsedSec = state.recordStartTime ? Math.max(1, Math.round((Date.now() - state.recordStartTime) / 1000)) : 1;
   state.isRecording = false;
   const bar = document.getElementById('voiceRecordingBar');
   if (bar) bar.classList.remove('active');
 
-  state.mediaRecorder.onstop = async () => {
-    const audioBlob = new Blob(state.audioChunks, { type: 'audio/webm' });
-    const file = new File([audioBlob], `voice_${Date.now()}.webm`, { type: 'audio/webm' });
+  if (state.wavRecorder) {
+    const { pcmChunks, sampleRate } = state.wavRecorder;
+    _cleanupVoiceCapture();
+    const wavBlob = _encodeWavBlob(pcmChunks, sampleRate);
+    const file = new File([wavBlob], `voice_${Date.now()}.wav`, { type: 'audio/wav' });
+    await _uploadRecordedAudioFile(file, elapsedSec);
+    return;
+  }
 
-    const formData = new FormData();
-    formData.append('message_type', 'audio');
-    formData.append('attachment', file);
-    formData.append('content', 'Tin nhắn thoại ghi âm');
-
-    if (state.replyingTo) {
-      formData.append('reply_to_id', state.replyingTo.id);
-      cancelReply();
-    }
-
-    showToast("Đang gửi tin nhắn thoại...");
-    try {
-      const res = await fetch(`/api/conversations/${state.currentConversationId}/send/`, {
-        method: 'POST',
-        headers: { 'X-CSRFToken': getCookie('csrftoken') },
-        body: formData
-      });
-      const newMsg = await res.json();
-      if (res.ok) {
-        state.messages.push(newMsg);
-        state.lastMessageId = newMsg.id;
-        renderTimeline();
-        scrollChatToBottom();
-        playNotificationSound();
-        loadConversations();
-        showToast("Đã gửi tin nhắn thoại thành công!");
-      }
-    } catch (err) {
-      showToast("Lỗi khi gửi bản ghi âm!");
-    }
-  };
-
-  state.mediaRecorder.stop();
+  if (state.mediaRecorder) {
+    const recorder = state.mediaRecorder;
+    state.mediaRecorder = null;
+    recorder.onstop = async () => {
+      try { recorder.stream?.getTracks().forEach(t => t.stop()); } catch (e) {}
+      const audioBlob = new Blob(state.audioChunks, { type: 'audio/webm' });
+      const file = new File([audioBlob], `voice_${Date.now()}.webm`, { type: 'audio/webm' });
+      await _uploadRecordedAudioFile(file, elapsedSec);
+    };
+    recorder.stop();
+  }
 }
 
 // ==============================================================================
@@ -2027,7 +2987,38 @@ async function loadContacts() {
     addFriendBanner.onclick = openNewChatModal;
     container.appendChild(addFriendBanner);
 
-    // Groups Section
+    // 1. Lời mời kết bạn đang chờ (Pending Friend Requests)
+    if (data.friend_requests && data.friend_requests.length > 0) {
+      const reqHeading = document.createElement('div');
+      reqHeading.className = 'contacts-section-heading';
+      reqHeading.innerHTML = `🔔 Lời mời kết bạn (${data.friend_requests.length})`;
+      reqHeading.style.color = '#0068ff';
+      container.appendChild(reqHeading);
+
+      data.friend_requests.forEach(r => {
+        const card = document.createElement('div');
+        card.className = 'contact-item-card friend-req-card';
+        card.style.cssText = 'background: rgba(0, 104, 255, 0.06); border-left: 3px solid #0068ff; margin-bottom: 6px;';
+        card.innerHTML = `
+          <div class="contact-item-left">
+            <div class="contact-avatar-wrapper">
+              <img src="${r.sender_avatar || 'https://ui-avatars.com/api/?name=User&background=0068ff&color=ffffff'}" alt="${escapeHtml(r.display_name)}">
+            </div>
+            <div class="contact-info-text">
+              <div class="contact-name">${escapeHtml(r.display_name)}</div>
+              <div class="contact-sub">${r.phone ? r.phone : `@${r.username}`} • ${r.created_at}</div>
+            </div>
+          </div>
+          <div style="display:flex; gap:6px;">
+            <button class="contact-chat-btn" style="background:#16a34a; padding:6px 12px; font-weight:600;" onclick="respondFriendRequest(${r.id}, 'accept')">Đồng ý</button>
+            <button class="contact-chat-btn" style="background:#64748b; padding:6px 10px;" onclick="respondFriendRequest(${r.id}, 'reject')">Từ chối</button>
+          </div>
+        `;
+        container.appendChild(card);
+      });
+    }
+
+    // 2. Nhóm đã tham gia (Groups Section)
     if (data.groups && data.groups.length > 0) {
       const grpHeading = document.createElement('div');
       grpHeading.className = 'contacts-section-heading';
@@ -2057,13 +3048,13 @@ async function loadContacts() {
       });
     }
 
-    // Friends Section
-    if (data.contacts && data.contacts.length > 0) {
-      const friendHeading = document.createElement('div');
-      friendHeading.className = 'contacts-section-heading';
-      friendHeading.innerText = `Danh sách bạn bè (${data.contacts.length})`;
-      container.appendChild(friendHeading);
+    // 3. Danh sách bạn bè (Friends Section)
+    const friendHeading = document.createElement('div');
+    friendHeading.className = 'contacts-section-heading';
+    friendHeading.innerText = `Danh sách bạn bè (${data.contacts ? data.contacts.length : 0})`;
+    container.appendChild(friendHeading);
 
+    if (data.contacts && data.contacts.length > 0) {
       data.contacts.forEach(u => {
         const card = document.createElement('div');
         card.className = 'contact-item-card';
@@ -2084,6 +3075,15 @@ async function loadContacts() {
         card.onclick = () => startDirectChatWithUser(u.id);
         container.appendChild(card);
       });
+    } else {
+      const emptyCard = document.createElement('div');
+      emptyCard.style.cssText = 'padding: 28px 16px; text-align: center; color: var(--zalo-text-muted);';
+      emptyCard.innerHTML = `
+        <div style="font-size: 32px; margin-bottom: 6px;">👥</div>
+        <div style="font-weight: 600; color: var(--zalo-text-primary); margin-bottom: 4px;">Chưa có bạn bè trong danh bạ</div>
+        <div style="font-size: 13px; line-height: 1.4;">Nhấn vào ô <b>"Thêm bạn mới"</b> ở trên và nhập số điện thoại hoặc tài khoản để kết bạn nhé!</div>
+      `;
+      container.appendChild(emptyCard);
     }
   } catch (err) {
     container.innerHTML = '<div style="padding:16px; color:#d32f2f;">Lỗi khi tải danh bạ!</div>';
@@ -2255,8 +3255,58 @@ async function submitCreateTask() {
 // 9. ADD FRIEND & SEARCH BY PHONE NUMBER (Zalo Web Style)
 // --------------------------------------------------------------------------
 
-function handleAddFriendRequest(userId, displayName) {
-  showToast(`Đã gửi lời mời kết bạn đến ${displayName}!`);
+async function handleAddFriendRequest(userId, displayName) {
+  try {
+    const res = await fetch('/api/friends/request/', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRFToken': getCookie('csrftoken'),
+      },
+      body: JSON.stringify({ user_id: userId })
+    });
+    const data = await res.json();
+    if (data.status === 'success') {
+      showToast(data.message || `Đã gửi lời mời kết bạn đến ${displayName}!`);
+      const btn = document.getElementById(`btnSendFriendReq-${userId}`);
+      if (btn) {
+        btn.disabled = true;
+        btn.innerText = "⏳ Đã gửi lời mời";
+        btn.style.opacity = '0.75';
+      }
+      await loadContacts();
+    } else {
+      showToast(data.message || "Không thể gửi lời mời kết bạn.");
+    }
+  } catch (e) {
+    showToast("Lỗi gửi lời mời kết bạn!");
+  }
+}
+
+async function respondFriendRequest(requestId, action) {
+  try {
+    const res = await fetch('/api/friends/respond/', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRFToken': getCookie('csrftoken'),
+      },
+      body: JSON.stringify({ request_id: requestId, action: action })
+    });
+    const data = await res.json();
+    if (data.status === 'success') {
+      showToast(data.message);
+      await loadContacts();
+      if (action === 'accept' && data.conversation_id) {
+        await loadConversations();
+        selectConversation(data.conversation_id);
+      }
+    } else {
+      showToast(data.message || "Lỗi xử lý lời mời!");
+    }
+  } catch (e) {
+    showToast("Lỗi kết nối máy chủ!");
+  }
 }
 
 async function searchFriendByPhone(phoneQuery) {
@@ -2266,7 +3316,7 @@ async function searchFriendByPhone(phoneQuery) {
 
   const phone = (phoneQuery !== undefined ? phoneQuery : (input ? input.value : '')).trim();
   if (!phone) {
-    showToast("Vui lòng nhập số điện thoại cần tìm!");
+    showToast("Vui lòng nhập số điện thoại hoặc tên tài khoản cần tìm!");
     if (input) input.focus();
     return;
   }
@@ -2286,6 +3336,44 @@ async function searchFriendByPhone(phoneQuery) {
     if (data.status === 'found') {
       const u = data.user;
       const onlineDot = u.is_online ? '<div class="contact-online-dot"></div>' : '';
+
+      let actionBtnHtml = '';
+      if (u.is_friend) {
+        actionBtnHtml = `
+          <button class="btn-card-action primary" onclick="startDirectChatWithUser(${u.id})">
+            <svg viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0-2-.9-2-2V4c0-1.1-.9-2-2-2zm0 14H5.2L4 17.2V4h16v12z"/></svg>
+            Nhắn tin (Bạn bè)
+          </button>
+        `;
+      } else if (u.has_sent_request) {
+        actionBtnHtml = `
+          <button class="btn-card-action primary" onclick="startDirectChatWithUser(${u.id})">
+            <svg viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0-2-.9-2-2V4c0-1.1-.9-2-2-2zm0 14H5.2L4 17.2V4h16v12z"/></svg>
+            Nhắn tin
+          </button>
+          <button class="btn-card-action secondary" disabled style="opacity:0.75; cursor:default;">
+            ⏳ Đã gửi lời mời
+          </button>
+        `;
+      } else if (u.incoming_request_id) {
+        actionBtnHtml = `
+          <button class="btn-card-action primary" style="background:#16a34a;" onclick="respondFriendRequest(${u.incoming_request_id}, 'accept')">
+            ✓ Đồng ý kết bạn
+          </button>
+        `;
+      } else {
+        actionBtnHtml = `
+          <button class="btn-card-action primary" onclick="startDirectChatWithUser(${u.id})">
+            <svg viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0-2-.9-2-2V4c0-1.1-.9-2-2-2zm0 14H5.2L4 17.2V4h16v12z"/></svg>
+            Nhắn tin
+          </button>
+          <button class="btn-card-action secondary" id="btnSendFriendReq-${u.id}" onclick="handleAddFriendRequest(${u.id}, '${escapeHtml(u.display_name)}')">
+            <svg viewBox="0 0 24 24"><path d="M15 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm-9-2V7H4v3H1v2h3v3h2v-3h3v-2H6zm9 4c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>
+            Kết bạn
+          </button>
+        `;
+      }
+
       resultArea.innerHTML = `
         <div class="found-user-card">
           <div class="user-card-cover"></div>
@@ -2301,14 +3389,7 @@ async function searchFriendByPhone(phoneQuery) {
             </div>
             ${u.bio ? `<div class="user-card-bio">"${escapeHtml(u.bio)}"</div>` : ''}
             <div class="user-card-actions">
-              <button class="btn-card-action primary" onclick="startDirectChatWithUser(${u.id})">
-                <svg viewBox="0 0 24 24"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0-2-.9-2-2V4c0-1.1-.9-2-2-2zm0 14H5.2L4 17.2V4h16v12z"/></svg>
-                Nhắn tin
-              </button>
-              <button class="btn-card-action secondary" onclick="handleAddFriendRequest(${u.id}, '${escapeHtml(u.display_name)}')">
-                <svg viewBox="0 0 24 24"><path d="M15 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm-9-2V7H4v3H1v2h3v3h2v-3h3v-2H6zm9 4c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>
-                Kết bạn
-              </button>
+              ${actionBtnHtml}
             </div>
           </div>
         </div>
@@ -2331,7 +3412,7 @@ async function searchFriendByPhone(phoneQuery) {
           <div class="alert-icon">🔍</div>
           <div class="alert-text">
             <strong>Không tìm thấy người dùng</strong>
-            <div>Số điện thoại <b>${escapeHtml(phone)}</b> chưa đăng ký tài khoản Zalo hoặc không cho phép tìm kiếm.</div>
+            <div>Số điện thoại <b>${escapeHtml(phone)}</b> chưa đăng ký tài khoản VKU NetChat hoặc không cho phép tìm kiếm.</div>
           </div>
         </div>
       `;
@@ -2363,11 +3444,23 @@ async function openNewChatModal() {
     resultArea.innerHTML = `
       <div class="phone-search-tip">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-        <span>Nhập số điện thoại để tìm kiếm bạn bè trên Zalo</span>
+        <span>Nhập số điện thoại để tìm kiếm bạn bè trên VKU NetChat</span>
       </div>
     `;
   }
   loadUsersForNewChat();
+}
+
+async function openNewChatModalWithQuery(query) {
+  openModal('newChatModal');
+  const input = document.getElementById('friendSearchPhoneInput');
+  const clearBtn = document.getElementById('btnClearPhoneInput');
+  if (input) {
+    input.value = query;
+  }
+  if (clearBtn) clearBtn.style.display = 'block';
+  searchFriendByPhone(query);
+  loadUsersForNewChat(query);
 }
 
 async function loadUsersForNewChat(query = '') {
@@ -2781,6 +3874,7 @@ function openForwardModal(msgId) {
     else if (msg.message_type === 'audio') snippet = '🎙️ [Tin nhắn thoại]';
     else if (msg.message_type === 'file') snippet = `📄 [Tệp tin] ${msg.attachment_name || ''}`;
     else if (msg.message_type === 'code') snippet = `💻 [Đoạn mã ${msg.code_language || 'Code'}]`;
+    else if (msg.message_type === 'location') snippet = `📍 [Vị trí] ${msg.location_address || msg.content || ''}`;
     snippetBox.innerHTML = `<strong>${escapeHtml(msg.sender_name)}:</strong> ${escapeHtml(snippet)}`;
   }
 
@@ -2962,7 +4056,7 @@ async function sendPastedImage() {
   const formData = new FormData();
   formData.append('message_type', 'image');
   formData.append('attachment', state.pastedImageFile);
-  formData.append('content', caption || 'Hình ảnh');
+  formData.append('content', caption);
 
   try {
     const res = await fetch(`/api/conversations/${state.currentConversationId}/send/`, {
@@ -2974,12 +4068,14 @@ async function sendPastedImage() {
     if (res.ok) {
       closeModal('pasteImagePreviewModal');
       state.pastedImageFile = null;
-      state.messages.push(newMsg);
-      state.lastMessageId = newMsg.id;
-      renderTimeline();
-      scrollChatToBottom();
+      if (newMsg && newMsg.id) {
+        state.messages.push(newMsg);
+        state.lastMessageId = newMsg.id;
+        appendMessageToTimeline(newMsg);
+        scrollChatToBottom();
+      }
       playNotificationSound();
-      loadConversations();
+      scheduleLoadConversations();
       showToast('Đã gửi hình ảnh thành công!');
     } else {
       showToast(newMsg.error || 'Gửi ảnh thất bại!');
@@ -3008,7 +4104,8 @@ function connectWebSocket(convId) {
   stopWebSocketPing();
 
   const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${wsProto}//${window.location.host}/ws/chat/${convId}/`;
+  const wsPort = window.WS_PORT || window.location.port;
+  const wsUrl = `${wsProto}//${window.location.hostname}:${wsPort}/ws/chat/${convId}/`;
 
   try {
     const socket = new WebSocket(wsUrl);
@@ -3085,17 +4182,59 @@ function handleWebSocketMessage(data) {
 
   if (type === 'chat_message') {
     const newMsg = data.message;
-    if (!state.messages.some(m => m.id === newMsg.id)) {
-      state.messages.push(newMsg);
-      state.lastMessageId = newMsg.id;
-      renderTimeline();
-      scrollChatToBottom();
-      playNotificationSound();
-      loadConversations();
-      if (!newMsg.is_me) {
-        sendMarkRead(newMsg.id);
+    if (!newMsg) return;
+
+    // 1. Chỉ khớp với tin nhắn trùng ID hoặc tin nhắn optimistic đang chờ (id >= 1000000000000)
+    const existingIndex = state.messages.findIndex(m => {
+      if (m.id === newMsg.id) return true;
+      const isPendingOptimistic = m.is_me && (m.id >= 1000000000000 || (m.temp_id && m.temp_id === m.id));
+      if (!isPendingOptimistic) return false;
+      if (m.attachment_name && newMsg.attachment_name && m.attachment_name === newMsg.attachment_name) return true;
+      if (m.message_type === newMsg.message_type && m.content === newMsg.content &&
+          Math.abs(new Date(m.created_at || 0) - new Date(newMsg.created_at || Date.now())) < 20000) {
+        return true;
+      }
+      return false;
+    });
+
+    if (existingIndex !== -1) {
+      // Cập nhật ID chính thức từ server, đồng thời cập nhật data-msg-id trong DOM (không render lại toàn bộ)
+      const oldId = state.messages[existingIndex].id;
+      state.messages[existingIndex].id = newMsg.id;
+      state.messages[existingIndex].temp_id = oldId;
+      if (newMsg.formatted_time) state.messages[existingIndex].formatted_time = newMsg.formatted_time;
+      if (newMsg.attachment_url) state.messages[existingIndex].attachment_url = newMsg.attachment_url;
+
+      const oldRow = document.querySelector(`.message-row[data-msg-id="${oldId}"]`);
+      if (oldRow) {
+        oldRow.dataset.msgId = newMsg.id;
+        oldRow.querySelectorAll('.react-btn, .reaction-pill, .msg-action-icon-btn, .msg-more-item').forEach(el => {
+          const onclickAttr = el.getAttribute('onclick');
+          if (onclickAttr && onclickAttr.includes(String(oldId))) {
+            el.setAttribute('onclick', onclickAttr.replaceAll(String(oldId), String(newMsg.id)));
+          }
+        });
+        if (newMsg.attachment_url) {
+          const playBtn = oldRow.querySelector('.audio-play-btn');
+          if (playBtn) {
+            playBtn.setAttribute('onclick', `togglePlayAudio(this, '${newMsg.attachment_url}')`);
+          }
+        }
+      }
+    } else {
+      // 2. Tin nhắn mới từ đối phương hoặc tin nhắn mới chưa có optimistic trong cuộc trò chuyện hiện tại
+      if (parseInt(newMsg.conversation_id) === parseInt(state.currentConversationId)) {
+        state.messages.push(newMsg);
+        state.lastMessageId = newMsg.id;
+        appendMessageToTimeline(newMsg);
+        scrollChatToBottom();
+        if (!newMsg.is_me) {
+          playNotificationSound();
+          sendMarkRead(newMsg.id);
+        }
       }
     }
+    scheduleLoadConversations();
   } else if (type === 'pong') {
     const now = Date.now();
     const rtt = Math.max(1, now - (data.client_timestamp || now));
@@ -3116,31 +4255,178 @@ function handleWebSocketMessage(data) {
       }
     }
   } else if (type === 'reaction_update') {
-    const msg = state.messages.find(m => m.id === data.message_id);
+    const msg = state.messages.find(m => parseInt(m.id) === parseInt(data.message_id));
     if (msg) {
       msg.reactions = data.reactions;
-      renderTimeline();
+      updateMessageRowReactions(msg);
       if (data.reactions && data.reactions.length > 0) {
         const lastReact = data.reactions[data.reactions.length - 1];
         triggerFloatingReaction(data.message_id, lastReact.emoji);
       }
     }
   } else if (type === 'message_recalled') {
-    const msg = state.messages.find(m => m.id === data.message_id);
+    const msg = state.messages.find(m => parseInt(m.id) === parseInt(data.message_id));
     if (msg) {
       msg.is_recalled = true;
       msg.content = data.content || "Tin nhắn đã được thu hồi";
-      renderTimeline();
+      updateMessageRowRecalled(msg);
     }
   } else if (type === 'message_pinned') {
-    if (state.currentConversation) {
+    if (state.currentConversation && (!data.conversation_id || parseInt(state.currentConversation.id) === parseInt(data.conversation_id))) {
       state.currentConversation.pinned_message = data.pinned_message;
+      updatePinnedMessageBanner(data.pinned_message);
     }
-    updatePinnedMessageBanner(data.pinned_message);
+    const c = state.conversations.find(conv => parseInt(conv.id) === parseInt(data.conversation_id));
+    if (c) {
+      c.pinned_message = data.pinned_message;
+    }
+  } else if (type === 'conversation_created') {
+    const conv = data.conversation;
+    if (conv) {
+      if (!state.conversations.some(c => parseInt(c.id) === parseInt(conv.id))) {
+        state.conversations.unshift(conv);
+        renderConversationsList();
+        playNotificationSound();
+        showToast(`🎉 Bạn vừa được thêm vào nhóm: ${conv.title}`);
+      }
+    }
+  } else if (type === 'group_updated') {
+    const conv = data.conversation;
+    const convId = (conv && conv.id) || data.conversation_id;
+    if (convId) {
+      const existing = state.conversations.find(c => parseInt(c.id) === parseInt(convId));
+      if (existing && conv) {
+        Object.assign(existing, conv);
+        renderConversationsList();
+      }
+      if (state.currentConversationId && parseInt(state.currentConversationId) === parseInt(convId)) {
+        if (conv) {
+          state.currentConversation = Object.assign(state.currentConversation || {}, conv);
+          updateConversationInfoPanel(state.currentConversation);
+          const titleElem = document.getElementById('currentChatTitle');
+          if (titleElem) titleElem.innerText = conv.title || conv.name;
+          const currentAvatar = document.getElementById('currentChatAvatar');
+          if (currentAvatar && conv.avatar_url) currentAvatar.src = conv.avatar_url;
+        }
+      }
+    }
+  } else if (type === 'group_removed' || type === 'group_disbanded') {
+    const convId = data.conversation_id;
+    state.conversations = state.conversations.filter(c => parseInt(c.id) !== parseInt(convId));
+    renderConversationsList();
+    if (state.currentConversationId && parseInt(state.currentConversationId) === parseInt(convId)) {
+      state.currentConversationId = null;
+      state.currentConversation = null;
+      const timeline = document.getElementById('chatTimeline');
+      if (timeline) {
+        timeline.innerHTML = `
+          <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; color:var(--zalo-text-muted);">
+            <div style="font-size:36px; margin-bottom:8px;">🚪</div>
+            <h4>Nhóm chat này đã bị giải tán hoặc bạn không còn là thành viên.</h4>
+          </div>
+        `;
+      }
+      const infoSidebar = document.getElementById('chatInfoSidebar');
+      if (infoSidebar) infoSidebar.style.display = 'none';
+      if (state.conversations.length > 0) {
+        selectConversation(state.conversations[0].id);
+      }
+    }
+    showToast(data.message || (type === 'group_disbanded' ? "Nhóm chat đã được giải tán!" : "Bạn đã được xóa khỏi nhóm."));
   } else if (type === 'user_status') {
     console.log(`[Presence] Người dùng ${data.display_name} hiện đang ${data.status}`);
+  } else if (type === 'user_update' || type === 'USER_UPDATE') {
+    const u = data.user;
+    if (u) {
+      const cacheBustedAv = u.avatar_url ? `${u.avatar_url}${u.avatar_url.includes('?') ? '&' : '?'}t=${Date.now()}` : '';
+      if (state.currentUser && state.currentUser.username === u.username) {
+        state.currentUser = { ...state.currentUser, ...u, avatar_url: cacheBustedAv || state.currentUser.avatar_url };
+        updateUserUI();
+      }
+      state.conversations.forEach(c => {
+        if (!c.is_group && c.other_username === u.username) {
+          if (u.display_name) c.title = u.display_name;
+          if (cacheBustedAv) c.avatar_url = cacheBustedAv;
+        }
+      });
+      renderConversationsList();
+      if (state.currentConversation && !state.currentConversation.is_group && state.currentConversation.other_username === u.username) {
+        if (u.display_name) {
+          state.currentConversation.title = u.display_name;
+          const chatTitle = document.getElementById('currentChatTitle');
+          if (chatTitle) chatTitle.innerText = u.display_name;
+        }
+        if (cacheBustedAv) {
+          state.currentConversation.avatar_url = cacheBustedAv;
+          const chatAv = document.getElementById('currentChatAvatar');
+          if (chatAv) chatAv.src = cacheBustedAv;
+          const infoAv = document.getElementById('infoPanelAvatar');
+          if (infoAv) infoAv.src = cacheBustedAv;
+          document.querySelectorAll('.message-row.other .msg-avatar').forEach(img => { img.src = cacheBustedAv; });
+        }
+      }
+      const contact = state.contacts.find(ct => ct.username === u.username);
+      if (contact) {
+        contact.display_name = u.display_name || contact.display_name;
+        contact.avatar_url = cacheBustedAv || contact.avatar_url;
+        contact.phone = u.phone || contact.phone;
+        renderContactsList();
+      }
+    }
+  } else if (type === 'friend_request_received') {
+    showToast(`🔔 ${data.data?.display_name || 'Ai đó'} vừa gửi lời mời kết bạn cho bạn!`, 6000);
+    playNotificationSound();
+    loadContacts();
+  } else if (type === 'friend_request_accepted') {
+    showToast(`🎉 ${data.data?.display_name || 'Bạn bè'} đã chấp nhận lời mời kết bạn!`, 6000);
+    playNotificationSound();
+    loadConversations();
+    loadContacts();
+  } else if (type === 'file_transfer_progress') {
+    showFileTransferProgress(data.file_name, data.progress, data.sent_bytes, data.total_bytes);
+  } else if (type === 'system_warning') {
+    showToast(data.message, 4000);
   } else if (type === 'webrtc_signal') {
     handleWebRTCSignalMessage(data);
+  }
+}
+
+function showFileTransferProgress(fileName, progress, sentBytes, totalBytes) {
+  let bar = document.getElementById('fileTransferProgressBar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'fileTransferProgressBar';
+    bar.style.position = 'fixed';
+    bar.style.bottom = '80px';
+    bar.style.right = '24px';
+    bar.style.backgroundColor = 'var(--zalo-bg-panel, #ffffff)';
+    bar.style.color = 'var(--zalo-text-main, #333333)';
+    bar.style.border = '1px solid var(--zalo-border-light, #e0e0e0)';
+    bar.style.boxShadow = '0 6px 18px rgba(0,0,0,0.18)';
+    bar.style.borderRadius = '10px';
+    bar.style.padding = '12px 18px';
+    bar.style.zIndex = '9999';
+    bar.style.minWidth = '290px';
+    document.body.appendChild(bar);
+  }
+  bar.style.display = 'block';
+  bar.innerHTML = `
+    <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:6px; font-weight:600;">
+      <span>📤 Phân mảnh 64KB & SHA-256</span>
+      <span style="color:#0068ff;">${progress}%</span>
+    </div>
+    <div style="font-size:11.5px; color:var(--zalo-text-muted); margin-bottom:6px; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;">
+      ${escapeHtml(fileName || 'Tệp tin')}
+    </div>
+    <div style="height:6px; background:#e2e8f0; border-radius:3px; overflow:hidden;">
+      <div style="height:100%; width:${progress}%; background:#0068ff; transition:width 0.15s ease;"></div>
+    </div>
+  `;
+  if (progress >= 100) {
+    setTimeout(() => {
+      if (bar) bar.style.display = 'none';
+      showToast(`✅ Đã truyền hoàn tất file '${escapeHtml(fileName || '')}' (SHA-256 OK)!`);
+    }, 1500);
   }
 }
 
@@ -3148,15 +4434,23 @@ function handleTypingInput() {
   if (!state.chatSocket || state.chatSocket.readyState !== WebSocket.OPEN) return;
   if (!state.isTypingSent) {
     state.isTypingSent = true;
-    state.chatSocket.send(JSON.stringify({ type: 'typing', is_typing: true }));
+    state.chatSocket.send(JSON.stringify({
+      type: 'TYPING',
+      conversation_id: state.currentConversationId,
+      is_typing: true
+    }));
   }
   if (state.typingTimer) clearTimeout(state.typingTimer);
   state.typingTimer = setTimeout(() => {
     state.isTypingSent = false;
     if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
-      state.chatSocket.send(JSON.stringify({ type: 'typing', is_typing: false }));
+      state.chatSocket.send(JSON.stringify({
+        type: 'TYPING',
+        conversation_id: state.currentConversationId,
+        is_typing: false
+      }));
     }
-  }, 2000);
+  }, 2200);
 }
 
 // --------------------------------------------------------------------------
@@ -3277,10 +4571,38 @@ function createVirtualVideoStream(avatarUrl, displayName) {
   return canvas.captureStream(25);
 }
 
-// Robust Media Stream Acquirer: Falls back gracefully if physical webcam is locked by another tab on same PC
+function createSilentAudioTrack() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    const ctx = new AudioCtx();
+    const oscillator = ctx.createOscillator();
+    const dst = oscillator.connect(ctx.createMediaStreamDestination());
+    oscillator.start();
+    const track = dst.stream.getAudioTracks()[0];
+    track.enabled = false;
+    return track;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Robust Media Stream Acquirer: Falls back gracefully if physical webcam is locked by another tab on same PC or blocked on insecure HTTP LAN
 async function acquireMediaStream(isVideo, user) {
   let stream = null;
   state.isVirtualCam = false;
+
+  const hasMediaDevices = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  if (!hasMediaDevices) {
+    console.warn("[WebRTC] navigator.mediaDevices.getUserMedia không khả dụng (do truy cập qua HTTP ngoài localhost mà trình duyệt chặn quyền Camera/Micro).");
+    showToast("⚠️ Trình duyệt chặn Camera/Micro trên HTTP! Hãy cấu hình cờ chrome://flags hoặc dùng HTTPS để đàm thoại thực tế.", 7000);
+    const virtualStream = createVirtualVideoStream(user?.avatar_url, user?.display_name);
+    state.isVirtualCam = true;
+    const silentAudio = createSilentAudioTrack();
+    const combinedTracks = [...virtualStream.getVideoTracks()];
+    if (silentAudio) combinedTracks.push(silentAudio);
+    return new MediaStream(combinedTracks);
+  }
 
   if (isVideo) {
     try {
@@ -3292,7 +4614,7 @@ async function acquireMediaStream(isVideo, user) {
       return stream;
     } catch (camErr) {
       console.warn("[WebRTC] Không thể mở webcam thực tế (có thể do đang mở ở tab khác trên cùng 1 máy tính):", camErr);
-      showToast("Webcam đang bận (trên cùng 1 máy tính). Hệ thống tự kích hoạt Camera Mô Phỏng để cuộc gọi tiếp tục!");
+      showToast("Webcam đang bận hoặc bị chặn. Hệ thống tự kích hoạt Camera Mô Phỏng để cuộc gọi tiếp tục!");
 
       // 2. Fall back to real mic + virtual video stream from canvas
       let audioTrack = null;
@@ -3301,6 +4623,7 @@ async function acquireMediaStream(isVideo, user) {
         audioTrack = audioStream.getAudioTracks()[0];
       } catch (micErr) {
         console.warn("[WebRTC] Mic cũng không truy cập được:", micErr);
+        audioTrack = createSilentAudioTrack();
       }
 
       const virtualStream = createVirtualVideoStream(user?.avatar_url, user?.display_name);
@@ -3317,8 +4640,13 @@ async function acquireMediaStream(isVideo, user) {
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
     } catch (e) {
-      console.error("[WebRTC] Lỗi mic cho voice call:", e);
-      throw e;
+      console.warn("[WebRTC] Lỗi mic cho voice call, chuyển sang luồng mô phỏng:", e);
+      showToast("Không truy cập được Micro vật lý. Kích hoạt đàm thoại âm thanh ảo.");
+      const silentAudio = createSilentAudioTrack();
+      const virtualStream = createVirtualVideoStream(user?.avatar_url, user?.display_name);
+      const combinedTracks = [];
+      if (silentAudio) combinedTracks.push(silentAudio);
+      stream = new MediaStream(combinedTracks.length > 0 ? combinedTracks : virtualStream.getTracks());
     }
     return stream;
   }
@@ -3349,8 +4677,210 @@ function updateCallStageUI(peerName, peerAvatar, statusText, isRinging = false) 
   }
 }
 
+function getActiveCallConvId() {
+  return state.activeCallConvId || state.pendingIncomingSignal?.conversation_id || state.currentConversationId;
+}
+
+function stopSocketCallMediaRelay() {
+  state.callRelayActive = false;
+  if (state.callVideoInterval) {
+    clearInterval(state.callVideoInterval);
+    state.callVideoInterval = null;
+  }
+  try {
+    state.callAudioProcessor?.disconnect();
+    state.callAudioSource?.disconnect();
+    state.callAudioGain?.disconnect();
+    state.callAudioCtx?.close().catch(() => {});
+  } catch (e) {}
+  state.callAudioProcessor = null;
+  state.callAudioSource = null;
+  state.callAudioGain = null;
+  state.callAudioCtx = null;
+
+  try {
+    state.remoteAudioCtx?.close().catch(() => {});
+  } catch (e) {}
+  state.remoteAudioCtx = null;
+  state.remoteAudioNextTime = 0;
+
+  const relayImg = document.getElementById('remoteRelayVideo');
+  if (relayImg) {
+    relayImg.style.display = 'none';
+    relayImg.removeAttribute('src');
+  }
+}
+
+function startSocketCallMediaRelay(isVideo) {
+  if (state.callRelayActive) return;
+  state.callRelayActive = true;
+  stopIncomingRingtone();
+
+  const liveDot = document.getElementById('callLiveDot');
+  const stageStatus = document.getElementById('callStageStatusText');
+  if (liveDot) liveDot.style.display = 'inline-block';
+  if (stageStatus) stageStatus.innerText = isVideo ? "Đang gọi Video trực tiếp (Socket TCP)" : "Đang gọi Thoại trực tiếp (Socket TCP)";
+
+  // 1. Thu âm thanh Micro real-time -> Downsample 8kHz Int16 PCM -> gửi qua Socket TCP
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx && state.localStream && state.localStream.getAudioTracks().length > 0) {
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      const source = ctx.createMediaStreamSource(state.localStream);
+      const processor = ctx.createScriptProcessor(2048, 1, 1);
+      const gain = ctx.createGain();
+      gain.gain.value = 0.00001; // Không bị trình duyệt tối ưu tắt onaudioprocess và hoàn toàn im lặng (-100dB)
+
+      const srcRate = ctx.sampleRate || 44100;
+      const dstRate = 8000;
+      const ratio = srcRate / dstRate;
+
+      processor.onaudioprocess = (ev) => {
+        // Luôn xóa sạch outputBuffer để tuyệt đối không phát ngược tiếng mic ra loa máy mình
+        try { ev.outputBuffer.getChannelData(0).fill(0); } catch (e) {}
+        if (!state.callRelayActive || state.isMicMuted) return;
+        if (!state.chatSocket || state.chatSocket.readyState !== WebSocket.OPEN) return;
+        const activeConvId = getActiveCallConvId();
+        if (!activeConvId) return;
+
+        const input = ev.inputBuffer.getChannelData(0);
+        const outLen = Math.max(1, Math.floor(input.length / ratio));
+        const pcm16 = new Int16Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+          const s = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)] || 0));
+          pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+        }
+        const bytes = new Uint8Array(pcm16.buffer);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        const b64 = btoa(bin);
+
+        state.chatSocket.send(JSON.stringify({
+          type: 'webrtc_signal',
+          action: 'media_audio',
+          conversation_id: activeConvId,
+          pcm: b64,
+          sr: dstRate
+        }));
+      };
+
+      source.connect(processor);
+      processor.connect(gain);
+      gain.connect(ctx.destination);
+      state.callAudioCtx = ctx;
+      state.callAudioSource = source;
+      state.callAudioProcessor = processor;
+      state.callAudioGain = gain;
+    }
+  } catch (e) {
+    console.warn("[Call Relay] Lỗi khởi tạo luồng âm thanh Socket:", e);
+  }
+
+  // 2. Nén khung hình JPEG từ localVideo gửi qua Socket TCP (hỗ trợ cả Camera & Chia sẻ màn hình)
+  if (isVideo || state.isScreenSharing) {
+    startSocketVideoRelayLoop();
+  }
+}
+
+function startSocketVideoRelayLoop() {
+  if (state.callVideoInterval) return;
+  const relayCanvas = document.createElement('canvas');
+  const rCtx = relayCanvas.getContext('2d');
+
+  state.callVideoInterval = setInterval(() => {
+    if (!state.callRelayActive) return;
+    if (!state.isScreenSharing && state.isCamOff) return;
+    if (!state.chatSocket || state.chatSocket.readyState !== WebSocket.OPEN) return;
+    if (state.nativeScreenInterval) return; // Đang chia sẻ màn hình qua Native Python -> không gửi đè khung webcam
+    const activeConvId = getActiveCallConvId();
+    const localVideo = document.getElementById('localVideo');
+    if (!activeConvId || !localVideo || localVideo.readyState < 2 || !localVideo.videoWidth || !localVideo.videoHeight) return;
+    try {
+      const targetW = state.isScreenSharing ? 640 : 320;
+      const targetH = state.isScreenSharing ? 360 : 240;
+      if (relayCanvas.width !== targetW || relayCanvas.height !== targetH) {
+        relayCanvas.width = targetW;
+        relayCanvas.height = targetH;
+      }
+      rCtx.drawImage(localVideo, 0, 0, targetW, targetH);
+      const frameDataUrl = relayCanvas.toDataURL('image/jpeg', state.isScreenSharing ? 0.55 : 0.45);
+      state.chatSocket.send(JSON.stringify({
+        type: 'webrtc_signal',
+        action: 'media_video',
+        conversation_id: activeConvId,
+        frame: frameDataUrl,
+        is_screen: !!state.isScreenSharing
+      }));
+    } catch (e) {}
+  }, 115);
+}
+
+function handleIncomingRelayAudio(data) {
+  if (!data || !data.pcm) return;
+  if (data.sender && state.currentUser && data.sender === state.currentUser.username) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!state.remoteAudioCtx || state.remoteAudioCtx.state === 'closed') {
+      state.remoteAudioCtx = new AudioCtx();
+      state.remoteAudioNextTime = 0;
+    }
+    const ctx = state.remoteAudioCtx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+
+    const bin = atob(data.pcm);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const pcm16 = new Int16Array(bytes.buffer);
+    const sr = data.sr || 8000;
+
+    const audioBuf = ctx.createBuffer(1, pcm16.length, sr);
+    const channel = audioBuf.getChannelData(0);
+    for (let i = 0; i < pcm16.length; i++) {
+      channel[i] = pcm16[i] / 32768.0;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(ctx.destination);
+
+    const now = ctx.currentTime;
+    if (state.remoteAudioNextTime < now) {
+      state.remoteAudioNextTime = now + 0.04;
+    }
+    src.start(state.remoteAudioNextTime);
+    state.remoteAudioNextTime += audioBuf.duration;
+  } catch (e) {}
+}
+
+function handleIncomingRelayVideo(data) {
+  if (!data || !data.frame) return;
+  if (data.sender && state.currentUser && data.sender === state.currentUser.username) return;
+  if (state.peerCamOff && !data.is_screen) return;
+  const stage = document.getElementById('callVideoStage');
+  const avatarStage = document.getElementById('callAvatarStage');
+  const remoteVideo = document.getElementById('remoteVideo');
+  if (!stage) return;
+
+  let relayImg = document.getElementById('remoteRelayVideo');
+  if (!relayImg) {
+    relayImg = document.createElement('img');
+    relayImg.id = 'remoteRelayVideo';
+    relayImg.style.cssText = 'position:absolute; inset:0; width:100%; height:100%; object-fit:cover; z-index:11; background:#000;';
+    stage.insertBefore(relayImg, stage.firstChild);
+  }
+  relayImg.style.zIndex = '11';
+  relayImg.style.objectFit = data.is_screen ? 'contain' : 'cover';
+  relayImg.src = data.frame;
+  relayImg.style.display = 'block';
+  if (remoteVideo) remoteVideo.style.display = 'none';
+  if (avatarStage) avatarStage.style.display = 'none';
+}
+
 async function logCallRecord(callType, callStatus, duration, callerId) {
-  if (!state.currentConversationId) return;
+  const convId = getActiveCallConvId();
+  if (!convId) return;
   const payload = {
     call_type: callType || 'voice',
     call_status: callStatus || 'completed',
@@ -3362,12 +4892,13 @@ async function logCallRecord(callType, callStatus, duration, callerId) {
   if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
     state.chatSocket.send(JSON.stringify({
       type: 'call_log',
+      conversation_id: convId,
       ...payload
     }));
   } else {
     // 2. Fallback to REST API
     try {
-      await fetch(`/api/conversations/${state.currentConversationId}/log_call/`, {
+      await fetch(`/api/conversations/${convId}/log_call/`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -3393,12 +4924,21 @@ async function startWebRTCCall(callType) {
   }
 
   state.currentCallType = callType;
+  state.activeCallConvId = state.currentConversationId;
+  const isVideo = callType === 'video';
   state.peerMicMuted = false;
   state.peerCamOff = false;
+  state.isCamOff = !isVideo;
   state.isSwappedVideo = false;
   state.callConnected = false;
   state.callInitiatorId = state.currentUser?.id;
-  const isVideo = callType === 'video';
+
+  const camBtnInit = document.getElementById('btnToggleCam');
+  const camOnInit = document.getElementById('camIconOn');
+  const camOffInit = document.getElementById('camIconOff');
+  if (camBtnInit) camBtnInit.classList.toggle('off', state.isCamOff);
+  if (camOnInit) camOnInit.style.display = state.isCamOff ? 'none' : 'block';
+  if (camOffInit) camOffInit.style.display = state.isCamOff ? 'block' : 'none';
 
   const modal = document.getElementById('activeCallModal');
   const typeBadge = document.getElementById('callTypeBadge');
@@ -3413,38 +4953,60 @@ async function startWebRTCCall(callType) {
   updateCallStageUI(peerName, peerAvatar, "Đang đổ chuông...", true);
 
   try {
+    // Mở khóa AudioContext phát loa ngay trong thao tác bấm nút (user gesture) để Chrome/Edge Windows không chặn âm thanh đến
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        if (!state.remoteAudioCtx || state.remoteAudioCtx.state === 'closed') {
+          state.remoteAudioCtx = new AudioCtx();
+          state.remoteAudioNextTime = 0;
+        }
+        if (state.remoteAudioCtx.state === 'suspended') state.remoteAudioCtx.resume().catch(() => {});
+      }
+    } catch (ae) {}
+
     const stream = await acquireMediaStream(isVideo, state.currentUser);
     state.localStream = stream;
     const localVideo = document.getElementById('localVideo');
-    if (localVideo) localVideo.srcObject = stream;
+    if (localVideo) {
+      // Chỉ gắn video track vào localVideo (KHÔNG gắn audio track) + muted=true để tuyệt đối không tự phát tiếng mic ra loa máy mình
+      localVideo.muted = true;
+      localVideo.volume = 0;
+      const vTracks = stream.getVideoTracks();
+      localVideo.srcObject = vTracks.length > 0 ? new MediaStream(vTracks) : null;
+      localVideo.play().catch(() => {});
+    }
 
-    // Gửi yêu cầu gọi qua WebSocket tới peer
+    // Gửi yêu cầu gọi qua WebSocket tới peer kèm cờ hỗ trợ WebRTC
     state.chatSocket.send(JSON.stringify({
       type: 'webrtc_signal',
       action: 'call_request',
+      conversation_id: state.activeCallConvId,
       call_type: callType,
+      supports_webrtc: (typeof RTCPeerConnection !== 'undefined'),
       sender_id: state.currentUser?.id,
-      sender_name: state.currentUser?.display_name || "Bạn bè Zalo",
+      sender_name: state.currentUser?.display_name || "Bạn bè VKU NetChat",
       sender_avatar: state.currentUser?.avatar_url || ""
     }));
     playIncomingRingtone();
   } catch (err) {
     console.error("Lỗi khởi tạo cuộc gọi:", err);
-    showToast("Không thể truy cập Microphone hoặc Camera! Vui lòng kiểm tra quyền trình duyệt.");
+    showToast("Không thể truy cập Microphone hoặc Camera! Vui lòng kiểm tra thiết bị.");
     endWebRTCCall(false);
   }
 }
 
 function handleIncomingCallSignal(signal) {
   state.pendingIncomingSignal = signal;
+  state.activeCallConvId = signal.conversation_id || state.currentConversationId;
   const modal = document.getElementById('incomingCallModal');
   const callerName = document.getElementById('incomingCallerName');
   const callerAvatar = document.getElementById('incomingCallerAvatar');
   const callSub = document.getElementById('incomingCallSub');
 
-  if (callerName) callerName.innerText = signal.sender_name || "Bạn bè Zalo";
+  if (callerName) callerName.innerText = signal.sender_name || "Bạn bè VKU NetChat";
   if (callerAvatar && signal.sender_avatar) callerAvatar.src = signal.sender_avatar;
-  if (callSub) callSub.innerText = signal.call_type === 'video' ? "Cuộc gọi video WebRTC P2P đến..." : "Cuộc gọi thoại WebRTC P2P đến...";
+  if (callSub) callSub.innerText = signal.call_type === 'video' ? "Cuộc gọi video đến..." : "Cuộc gọi thoại đến...";
 
   if (modal) modal.style.display = 'flex';
   playIncomingRingtone();
@@ -3460,35 +5022,75 @@ async function acceptIncomingCall() {
 
   const isVideo = signal.call_type === 'video';
   state.currentCallType = signal.call_type;
+  state.activeCallConvId = signal.conversation_id || state.currentConversationId;
   state.peerMicMuted = false;
   state.peerCamOff = false;
+  state.isCamOff = !isVideo;
   state.isSwappedVideo = false;
   state.callConnected = true;
   state.callInitiatorId = signal.sender_id;
+
+  const camBtnAcc = document.getElementById('btnToggleCam');
+  const camOnAcc = document.getElementById('camIconOn');
+  const camOffAcc = document.getElementById('camIconOff');
+  if (camBtnAcc) camBtnAcc.classList.toggle('off', state.isCamOff);
+  if (camOnAcc) camOnAcc.style.display = state.isCamOff ? 'none' : 'block';
+  if (camOffAcc) camOffAcc.style.display = state.isCamOff ? 'block' : 'none';
 
   const callModal = document.getElementById('activeCallModal');
   const typeBadge = document.getElementById('callTypeBadge');
   const localPip = document.getElementById('localVideoPip');
 
-  if (typeBadge) typeBadge.innerText = isVideo ? "Cuộc gọi video P2P" : "Cuộc gọi thoại P2P";
+  if (typeBadge) typeBadge.innerText = isVideo ? "Cuộc gọi video" : "Cuộc gọi thoại";
   if (localPip) localPip.style.display = isVideo ? 'block' : 'none';
   if (callModal) callModal.style.display = 'flex';
 
   const callerName = signal.sender_name || "Đối phương";
   const callerAvatar = signal.sender_avatar || "https://ui-avatars.com/api/?name=User&background=0068ff&color=ffffff";
-  updateCallStageUI(callerName, callerAvatar, "Đang kết nối P2P...", false);
+  updateCallStageUI(callerName, callerAvatar, "Đang kết nối...", false);
 
   try {
+    // Mở khóa AudioContext phát loa ngay trong thao tác bấm nút (user gesture) để Chrome/Edge Windows không chặn âm thanh đến
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        if (!state.remoteAudioCtx || state.remoteAudioCtx.state === 'closed') {
+          state.remoteAudioCtx = new AudioCtx();
+          state.remoteAudioNextTime = 0;
+        }
+        if (state.remoteAudioCtx.state === 'suspended') state.remoteAudioCtx.resume().catch(() => {});
+      }
+    } catch (ae) {}
+
     const stream = await acquireMediaStream(isVideo, state.currentUser);
     state.localStream = stream;
     const localVideo = document.getElementById('localVideo');
-    if (localVideo) localVideo.srcObject = stream;
+    if (localVideo) {
+      // Chỉ gắn video track vào localVideo (KHÔNG gắn audio track) + muted=true để tuyệt đối không tự phát tiếng mic ra loa máy mình
+      localVideo.muted = true;
+      localVideo.volume = 0;
+      const vTracks = stream.getVideoTracks();
+      localVideo.srcObject = vTracks.length > 0 ? new MediaStream(vTracks) : null;
+      localVideo.play().catch(() => {});
+    }
 
-    // Gửi tín hiệu chấp nhận cuộc gọi
+    const myHasWebRTC = (typeof RTCPeerConnection !== 'undefined');
+    const peerHasWebRTC = (signal.supports_webrtc !== false);
+    const useWebRTC = myHasWebRTC && peerHasWebRTC;
+
+    // Gửi tín hiệu chấp nhận cuộc gọi về ĐÚNG hội thoại của cuộc gọi
+    const activeConvId = getActiveCallConvId();
     state.chatSocket.send(JSON.stringify({
       type: 'webrtc_signal',
-      action: 'call_accept'
+      action: 'call_accept',
+      conversation_id: activeConvId,
+      supports_webrtc: useWebRTC
     }));
+
+    if (!useWebRTC) {
+      // Linux PyWebView WebKit2GTK không có RTCPeerConnection -> bật truyền thoại/video real-time qua Socket TCP
+      startSocketCallMediaRelay(isVideo);
+    }
 
     startCallTimer();
   } catch (err) {
@@ -3506,11 +5108,13 @@ function declineIncomingCall() {
   const signal = state.pendingIncomingSignal;
   const callType = signal?.call_type || state.currentCallType || 'voice';
   const callerId = signal?.sender_id || state.callInitiatorId;
+  const activeConvId = getActiveCallConvId();
 
   if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
     state.chatSocket.send(JSON.stringify({
       type: 'webrtc_signal',
-      action: 'call_reject'
+      action: 'call_reject',
+      conversation_id: activeConvId
     }));
   }
 
@@ -3518,9 +5122,11 @@ function declineIncomingCall() {
   logCallRecord(callType, 'rejected', 0, callerId);
 
   state.pendingIncomingSignal = null;
+  state.activeCallConvId = null;
 }
 
 function createPeerConnection() {
+  if (typeof RTCPeerConnection === 'undefined') return null;
   if (state.peerConnection) return state.peerConnection;
 
   const pc = new RTCPeerConnection(state.rtcConfig);
@@ -3530,6 +5136,17 @@ function createPeerConnection() {
     state.localStream.getTracks().forEach(track => {
       pc.addTrack(track, state.localStream);
     });
+  }
+
+  // Đảm bảo luôn có sẵn Transceiver hai chiều cho Audio và Video
+  try {
+    const transceivers = pc.getTransceivers();
+    const hasAudio = transceivers.some(t => t.receiver?.track?.kind === 'audio');
+    const hasVideo = transceivers.some(t => t.receiver?.track?.kind === 'video');
+    if (!hasAudio) pc.addTransceiver('audio', { direction: 'sendrecv' });
+    if (!hasVideo) pc.addTransceiver('video', { direction: 'sendrecv' });
+  } catch (te) {
+    console.warn("[WebRTC] addTransceiver:", te);
   }
 
   pc.ontrack = (event) => {
@@ -3545,9 +5162,15 @@ function createPeerConnection() {
         remoteVideo.srcObject.addTrack(event.track);
       }
 
-      remoteVideo.play().catch(e => console.warn("[WebRTC] Autoplay remoteVideo bị hạn chế:", e));
+      remoteVideo.onplay = () => {
+        if (avatarStage) avatarStage.style.display = 'none';
+        remoteVideo.style.display = 'block';
+      };
 
-      if (event.track.kind === 'video' && state.currentCallType === 'video' && !state.peerCamOff) {
+      remoteVideo.play().catch(e => console.warn("[WebRTC] Autoplay remoteVideo:", e));
+
+      if (event.track.kind === 'video') {
+        state.peerCamOff = false;
         remoteVideo.style.display = 'block';
         if (avatarStage) avatarStage.style.display = 'none';
       }
@@ -3556,9 +5179,11 @@ function createPeerConnection() {
 
   pc.onicecandidate = (event) => {
     if (event.candidate && state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
+      const activeConvId = getActiveCallConvId();
       state.chatSocket.send(JSON.stringify({
         type: 'webrtc_signal',
         action: 'ice_candidate',
+        conversation_id: activeConvId,
         candidate: event.candidate
       }));
     }
@@ -3609,28 +5234,50 @@ async function flushIceCandidatesQueue() {
 async function handleWebRTCSignalMessage(data) {
   const action = data.action;
 
+  if (action === 'media_audio') {
+    handleIncomingRelayAudio(data);
+    return;
+  } else if (action === 'media_video') {
+    handleIncomingRelayVideo(data);
+    return;
+  }
+
   if (action === 'call_request') {
     handleIncomingCallSignal(data);
   } else if (action === 'call_accept') {
     state.callConnected = true;
+    if (data.conversation_id) state.activeCallConvId = data.conversation_id;
     stopIncomingRingtone();
     const stageStatus = document.getElementById('callStageStatusText');
-    if (stageStatus) stageStatus.innerText = "Đối phương đã nhận lời, đang thiết lập kênh P2P...";
+    const activeConvId = getActiveCallConvId();
+    const useWebRTC = (typeof RTCPeerConnection !== 'undefined') && (data.supports_webrtc !== false);
 
-    const pc = createPeerConnection();
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    state.chatSocket.send(JSON.stringify({
-      type: 'webrtc_signal',
-      action: 'offer',
-      sdp: pc.localDescription
-    }));
+    if (useWebRTC) {
+      if (stageStatus) stageStatus.innerText = "Đối phương đã nhận lời, đang thiết lập kênh P2P...";
+      const pc = createPeerConnection();
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      state.chatSocket.send(JSON.stringify({
+        type: 'webrtc_signal',
+        action: 'offer',
+        conversation_id: activeConvId,
+        sdp: pc.localDescription
+      }));
+    } else {
+      startSocketCallMediaRelay(state.currentCallType === 'video');
+    }
     startCallTimer();
   } else if (action === 'call_reject') {
     stopIncomingRingtone();
     showToast("Đối phương đã từ chối cuộc gọi.");
     endWebRTCCall(false);
   } else if (action === 'offer') {
+    if (typeof RTCPeerConnection === 'undefined') {
+      startSocketCallMediaRelay(state.currentCallType === 'video');
+      return;
+    }
+    const activeConvId = data.conversation_id || getActiveCallConvId();
+    state.activeCallConvId = activeConvId;
     const pc = createPeerConnection();
     await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
     await flushIceCandidatesQueue();
@@ -3640,6 +5287,7 @@ async function handleWebRTCSignalMessage(data) {
     state.chatSocket.send(JSON.stringify({
       type: 'webrtc_signal',
       action: 'answer',
+      conversation_id: activeConvId,
       sdp: pc.localDescription
     }));
   } else if (action === 'answer') {
@@ -3659,18 +5307,61 @@ async function handleWebRTCSignalMessage(data) {
   } else if (action === 'peer_cam_toggle') {
     state.peerCamOff = data.is_cam_off;
     const remoteVideo = document.getElementById('remoteVideo');
+    const relayImg = document.getElementById('remoteRelayVideo');
     const avatarStage = document.getElementById('callAvatarStage');
     const stageStatus = document.getElementById('callStageStatusText');
 
     if (state.peerCamOff) {
       if (remoteVideo) remoteVideo.style.display = 'none';
+      if (relayImg) relayImg.style.display = 'none';
       if (avatarStage) avatarStage.style.display = 'flex';
       if (stageStatus) stageStatus.innerText = "Đối phương đã tắt camera";
     } else {
-      if (remoteVideo) remoteVideo.style.display = 'block';
+      if (state.callRelayActive && relayImg) {
+        relayImg.style.display = 'block';
+      } else if (remoteVideo) {
+        remoteVideo.style.display = 'block';
+      }
       if (avatarStage) avatarStage.style.display = 'none';
     }
     showToast(`Đối phương đã ${state.peerCamOff ? 'tắt' : 'bật'} camera.`);
+  } else if (action === 'screen_share_start') {
+    const remoteVideo = document.getElementById('remoteVideo');
+    const relayImg = document.getElementById('remoteRelayVideo');
+    const avatarStage = document.getElementById('callAvatarStage');
+    if (state.isSwappedVideo) {
+      toggleSwapVideo();
+    }
+    state.peerCamOff = false;
+    if (relayImg && state.callRelayActive) {
+      relayImg.style.objectFit = 'contain';
+      relayImg.style.display = 'block';
+    } else if (remoteVideo) {
+      remoteVideo.classList.add('screen-share');
+      remoteVideo.style.display = 'block';
+      remoteVideo.play().catch(e => {});
+    }
+    if (avatarStage) avatarStage.style.display = 'none';
+
+    showToast(`🖥️ ${data.sender_name || 'Đối phương'} đang chia sẻ toàn bộ màn hình.`);
+    if (!document.getElementById('remoteScreenSharePill')) {
+      const videoStage = document.getElementById('callVideoStage');
+      if (videoStage) {
+        const pill = document.createElement('div');
+        pill.id = 'remoteScreenSharePill';
+        pill.className = 'screen-share-indicator-pill';
+        pill.innerHTML = `<span class="pulse-dot"></span> Đang xem màn hình của ${escapeHtml(data.sender_name || 'đối phương')}`;
+        videoStage.appendChild(pill);
+      }
+    }
+  } else if (action === 'screen_share_stop') {
+    const remoteVideo = document.getElementById('remoteVideo');
+    const relayImg = document.getElementById('remoteRelayVideo');
+    const pill = document.getElementById('remoteScreenSharePill');
+    if (pill) pill.remove();
+    if (remoteVideo) remoteVideo.classList.remove('screen-share');
+    if (relayImg) relayImg.style.objectFit = 'cover';
+    showToast("Đối phương đã dừng chia sẻ màn hình.");
   } else if (action === 'call_end') {
     showToast("Cuộc gọi đã kết thúc.");
     endWebRTCCall(false);
@@ -3694,6 +5385,12 @@ function startCallTimer() {
 
 function toggleCallMic() {
   state.isMicMuted = !state.isMicMuted;
+  if (state.callAudioCtx && state.callAudioCtx.state === 'suspended') {
+    state.callAudioCtx.resume().catch(() => {});
+  }
+  if (state.remoteAudioCtx && state.remoteAudioCtx.state === 'suspended') {
+    state.remoteAudioCtx.resume().catch(() => {});
+  }
 
   // 1. Mute/unmute all local audio tracks
   if (state.localStream) {
@@ -3724,9 +5421,11 @@ function toggleCallMic() {
 
   // 4. Notify peer through WebSocket signaling
   if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
+    const activeConvId = getActiveCallConvId();
     state.chatSocket.send(JSON.stringify({
       type: 'webrtc_signal',
       action: 'peer_mic_toggle',
+      conversation_id: activeConvId,
       is_muted: state.isMicMuted
     }));
   }
@@ -3738,14 +5437,84 @@ function toggleCallMic() {
   }
 }
 
-function toggleCallCam() {
+async function toggleCallCam() {
   state.isCamOff = !state.isCamOff;
 
-  // 1. Mute/unmute all local video tracks
-  if (state.localStream) {
-    state.localStream.getVideoTracks().forEach(track => {
-      track.enabled = !state.isCamOff;
-    });
+  // 1. Nếu mở lại camera mà localStream chưa có video track vật lý (hoặc đã bị giải phóng):
+  if (!state.isCamOff) {
+    let videoTrack = state.localStream ? state.localStream.getVideoTracks().find(t => t.readyState !== 'ended') : null;
+
+    if (!videoTrack) {
+      try {
+        const camStream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 1280 }, height: { ideal: 720 } }
+        });
+        videoTrack = camStream.getVideoTracks()[0];
+        if (state.localStream) {
+          state.localStream.addTrack(videoTrack);
+        } else {
+          state.localStream = camStream;
+        }
+      } catch (e) {
+        console.warn("Không thể kích hoạt webcam thực tế, kích hoạt camera mô phỏng:", e);
+        const virtualStream = createVirtualVideoStream(state.currentUser?.avatar_url, state.currentUser?.display_name);
+        videoTrack = virtualStream.getVideoTracks()[0];
+        if (state.localStream) {
+          state.localStream.addTrack(videoTrack);
+        } else {
+          state.localStream = virtualStream;
+        }
+      }
+    }
+
+    if (videoTrack) {
+      videoTrack.enabled = true;
+      if (state.peerConnection) {
+        const transceivers = state.peerConnection.getTransceivers ? state.peerConnection.getTransceivers() : [];
+        const videoTransceiver = transceivers.find(t => t.receiver?.track?.kind === 'video' || t.sender?.track?.kind === 'video');
+        const videoSender = videoTransceiver ? videoTransceiver.sender : state.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
+
+        if (videoSender) {
+          try {
+            await videoSender.replaceTrack(videoTrack);
+          } catch (rte) {
+            console.warn("replaceTrack error:", rte);
+          }
+        } else {
+          state.peerConnection.addTrack(videoTrack, state.localStream);
+        }
+      }
+    }
+
+    const localPipOn = document.getElementById('localVideoPip');
+    const localVideo = document.getElementById('localVideo');
+    if (localPipOn) localPipOn.style.display = 'block';
+    if (localVideo) {
+      localVideo.muted = true;
+      localVideo.volume = 0;
+      localVideo.style.display = 'block';
+      const vTracks = state.localStream ? state.localStream.getVideoTracks() : [];
+      localVideo.srcObject = vTracks.length > 0 ? new MediaStream(vTracks) : null;
+      localVideo.play().catch(() => {});
+    }
+
+    // Nếu đang gọi qua Socket TCP Relay (hoặc bắt đầu từ cuộc gọi thoại) -> đảm bảo bật vòng lặp gửi khung video ngay
+    const pcConnectedCam = state.peerConnection &&
+      (state.peerConnection.iceConnectionState === 'connected' || state.peerConnection.iceConnectionState === 'completed');
+    if (state.callRelayActive || !pcConnectedCam) {
+      if (!state.callRelayActive) {
+        startSocketCallMediaRelay(true);
+      } else {
+        startSocketVideoRelayLoop();
+      }
+    }
+  } else {
+    // Tắt camera: disable all video tracks
+    if (state.localStream) {
+      state.localStream.getVideoTracks().forEach(track => {
+        track.enabled = false;
+      });
+    }
   }
 
   // 2. Mute/unmute all RTCRtpSender video tracks
@@ -3770,9 +5539,11 @@ function toggleCallCam() {
 
   // 4. Notify peer through WebSocket signaling
   if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
+    const activeConvId = getActiveCallConvId();
     state.chatSocket.send(JSON.stringify({
       type: 'webrtc_signal',
       action: 'peer_cam_toggle',
+      conversation_id: activeConvId,
       is_cam_off: state.isCamOff
     }));
   }
@@ -3783,6 +5554,7 @@ function toggleCallCam() {
 function toggleSwapVideo() {
   const remoteVideo = document.getElementById('remoteVideo');
   const localVideo = document.getElementById('localVideo');
+  const avatarStage = document.getElementById('callAvatarStage');
   const labelText = document.getElementById('pipLabelText');
   if (!remoteVideo || !localVideo) return;
 
@@ -3794,8 +5566,19 @@ function toggleSwapVideo() {
   remoteVideo.play().catch(e => {});
   localVideo.play().catch(e => {});
 
-  if (labelText) {
-    labelText.innerText = state.isSwappedVideo ? (state.currentConversation?.title || "Đối phương") : "Bạn";
+  if (state.isSwappedVideo) {
+    if (labelText) labelText.innerText = state.currentConversation?.title || "Đối phương";
+    if (avatarStage) avatarStage.style.display = 'none';
+    remoteVideo.style.display = 'block';
+  } else {
+    if (labelText) labelText.innerText = "Bạn";
+    if (state.peerCamOff) {
+      remoteVideo.style.display = 'none';
+      if (avatarStage) avatarStage.style.display = 'flex';
+    } else {
+      remoteVideo.style.display = 'block';
+      if (avatarStage) avatarStage.style.display = 'none';
+    }
   }
 }
 
@@ -3807,6 +5590,7 @@ function toggleFullscreenCall() {
 
 function endWebRTCCall(sendSignal = true) {
   stopIncomingRingtone();
+  stopSocketCallMediaRelay();
   clearInterval(state.callTimerInterval);
   state.callTimerInterval = null;
 
@@ -3823,10 +5607,12 @@ function endWebRTCCall(sendSignal = true) {
   const callStatus = state.callConnected ? 'completed' : 'missed';
 
   if (sendSignal) {
+    const activeConvId = getActiveCallConvId();
     if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
       state.chatSocket.send(JSON.stringify({
         type: 'webrtc_signal',
-        action: 'call_end'
+        action: 'call_end',
+        conversation_id: activeConvId
       }));
     }
     // Ghi nhận lịch sử cuộc gọi vào hội thoại
@@ -3840,11 +5626,29 @@ function endWebRTCCall(sendSignal = true) {
 
   state.callStartTime = null;
   state.callConnected = false;
+  state.activeCallConvId = null;
+  state.pendingIncomingSignal = null;
 
   if (state.peerConnection) {
     state.peerConnection.close();
     state.peerConnection = null;
   }
+
+  if (state.nativeScreenInterval) {
+    clearInterval(state.nativeScreenInterval);
+    state.nativeScreenInterval = null;
+    fetch('/api/screen/stop/', { method: 'POST' }).catch(() => {});
+  }
+  const localScreenPreview = document.getElementById('localScreenPreviewImg');
+  if (localScreenPreview) localScreenPreview.remove();
+  if (state.screenStream) {
+    state.screenStream.getTracks().forEach(t => t.stop());
+    state.screenStream = null;
+  }
+  state.isScreenSharing = false;
+  document.getElementById('btnToggleScreenShare')?.classList.remove('screen-share-active');
+  document.getElementById('screenShareIndicatorPill')?.remove();
+  document.getElementById('remoteScreenSharePill')?.remove();
 
   if (state.localStream) {
     state.localStream.getTracks().forEach(t => t.stop());
@@ -3905,9 +5709,9 @@ function endWebRTCCall(sendSignal = true) {
 // 11.4 WEBRTC SCREEN SHARING, GROUP MANAGEMENT & NETWORK INSPECTOR FUNCTIONS
 // ==============================================================================
 
-// 1. WebRTC Screen Sharing (2.1)
+// 1. WebRTC & Socket TCP Relay Screen Sharing (2.1)
 async function toggleScreenShare() {
-  if (!state.peerConnection) {
+  if (!state.peerConnection && !state.callRelayActive && !state.callConnected) {
     showToast("Cuộc gọi chưa được kết nối!");
     return;
   }
@@ -3915,9 +5719,19 @@ async function toggleScreenShare() {
   const btn = document.getElementById('btnToggleScreenShare');
   const videoStage = document.getElementById('callVideoStage');
   const localVideo = document.getElementById('localVideo');
+  const localPip = document.getElementById('localVideoPip');
 
   if (state.isScreenSharing) {
-    // Stop sharing
+    // Stop sharing (cả WebRTC / getDisplayMedia lẫn Native Python Screen Capture)
+    if (state.nativeScreenInterval) {
+      clearInterval(state.nativeScreenInterval);
+      state.nativeScreenInterval = null;
+      fetch('/api/screen/stop/', { method: 'POST' }).catch(() => {});
+    }
+    const localPreviewImg = document.getElementById('localScreenPreviewImg');
+    if (localPreviewImg) localPreviewImg.remove();
+    if (localVideo) localVideo.style.display = 'block';
+
     if (state.screenStream) {
       state.screenStream.getTracks().forEach(t => t.stop());
       state.screenStream = null;
@@ -3927,61 +5741,166 @@ async function toggleScreenShare() {
     const existingPill = document.getElementById('screenShareIndicatorPill');
     if (existingPill) existingPill.remove();
 
-    // Revert video track to camera track
+    // Revert video track to camera track (WebRTC & Socket Relay)
     if (state.localStream) {
-      const camTrack = state.localStream.getVideoTracks()[0];
-      const videoSender = state.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
-      if (videoSender && camTrack) {
-        await videoSender.replaceTrack(camTrack);
+      if (state.peerConnection) {
+        const camTrack = state.localStream.getVideoTracks()[0];
+        const videoSender = state.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
+        if (videoSender && camTrack) {
+          await videoSender.replaceTrack(camTrack);
+        }
       }
-      if (localVideo) localVideo.srcObject = state.localStream;
+      if (localVideo) {
+        localVideo.muted = true;
+        localVideo.volume = 0;
+        const vTracks = state.localStream.getVideoTracks();
+        localVideo.srcObject = vTracks.length > 0 ? new MediaStream(vTracks) : null;
+        localVideo.play().catch(() => {});
+      }
+    }
+
+    if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
+      const activeConvId = getActiveCallConvId();
+      state.chatSocket.send(JSON.stringify({
+        type: 'webrtc_signal',
+        action: 'screen_share_stop',
+        conversation_id: activeConvId
+      }));
     }
     showToast("Đã dừng chia sẻ màn hình.");
   } else {
-    // Start screen sharing
-    try {
-      const screenStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { cursor: 'always' },
-        audio: false
-      });
-      state.screenStream = screenStream;
-      const screenTrack = screenStream.getVideoTracks()[0];
+    // Start screen sharing:
+    // Trong ứng dụng Desktop PyWebView (Windows dùng PIL.ImageGrab, Ubuntu Wayland dùng XDG Portal + PipeWire),
+    // ưu tiên gọi Native Python Screen Capture (/api/screen/start/) để tránh lỗi màn hình đen của WebView2 / WebKit2GTK.
+    // Trên trình duyệt thường (Chrome/Edge), dùng getDisplayMedia.
+    let startedWithBrowser = false;
+    const preferNativeDesktop = (typeof window.pywebview !== 'undefined') || (typeof RTCPeerConnection === 'undefined');
+    if (!preferNativeDesktop && navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
+      try {
+        const screenStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: false
+        });
+        state.screenStream = screenStream;
+        const screenTrack = screenStream.getVideoTracks()[0];
 
-      screenTrack.onended = () => {
-        if (state.isScreenSharing) {
-          toggleScreenShare();
+        screenTrack.onended = () => {
+          if (state.isScreenSharing) {
+            toggleScreenShare();
+          }
+        };
+
+        if (state.peerConnection) {
+          const videoSender = state.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
+          if (videoSender) {
+            await videoSender.replaceTrack(screenTrack);
+          } else {
+            state.peerConnection.addTrack(screenTrack, screenStream);
+          }
         }
-      };
 
-      const videoSender = state.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
-      if (videoSender) {
-        await videoSender.replaceTrack(screenTrack);
-      } else {
-        state.peerConnection.addTrack(screenTrack, screenStream);
-      }
-
-      if (localVideo) {
-        localVideo.srcObject = screenStream;
-      }
-
-      state.isScreenSharing = true;
-      if (btn) btn.classList.add('screen-share-active');
-
-      if (videoStage && !document.getElementById('screenShareIndicatorPill')) {
-        const pill = document.createElement('div');
-        pill.id = 'screenShareIndicatorPill';
-        pill.className = 'screen-share-indicator-pill';
-        pill.innerHTML = '<span class="pulse-dot"></span> Đang chia sẻ màn hình máy tính';
-        videoStage.appendChild(pill);
-      }
-
-      showToast("🖥️ Đang chia sẻ màn hình của bạn!");
-    } catch (err) {
-      console.warn("Screen share cancelled/error:", err);
-      if (err.name !== 'NotAllowedError') {
-        showToast("Không thể chia sẻ màn hình: " + (err.message || err));
+        if (localPip) localPip.style.display = 'block';
+        if (localVideo) {
+          localVideo.muted = true;
+          localVideo.volume = 0;
+          localVideo.style.display = 'block';
+          localVideo.srcObject = screenStream;
+          localVideo.play().catch(() => {});
+        }
+        startedWithBrowser = true;
+      } catch (err) {
+        console.warn("getDisplayMedia không khả dụng, chuyển sang chia sẻ màn hình Native Python:", err);
       }
     }
+
+    // Fallback: Native Python Screen Capture (PIL trên Windows/X11, XDG Portal + PipeWire trên Ubuntu Wayland)
+    if (!startedWithBrowser) {
+      try {
+        showToast("🖥️ Đang mở bộ chọn chia sẻ màn hình hệ thống...");
+        const startRes = await fetch('/api/screen/start/', { method: 'POST' });
+        const startData = await startRes.json();
+        if (!startRes.ok) {
+          showToast(startData.error || "Không thể khởi động chia sẻ màn hình!");
+          return;
+        }
+
+        if (localPip) localPip.style.display = 'block';
+        if (localVideo) localVideo.style.display = 'none';
+        let localPreviewImg = document.getElementById('localScreenPreviewImg');
+        if (!localPreviewImg && localPip) {
+          localPreviewImg = document.createElement('img');
+          localPreviewImg.id = 'localScreenPreviewImg';
+          localPreviewImg.style.cssText = 'width:100%; height:100%; object-fit:contain; background:#000; display:block;';
+          localPip.insertBefore(localPreviewImg, localPip.firstChild);
+        }
+
+        let fetchingFrame = false;
+        state.nativeScreenInterval = setInterval(async () => {
+          if (!state.isScreenSharing || fetchingFrame) return;
+          fetchingFrame = true;
+          try {
+            const fRes = await fetch('/api/screen/frame/');
+            const fData = await fRes.json();
+            if (fData && fData.frame) {
+              const pImg = document.getElementById('localScreenPreviewImg');
+              if (pImg) pImg.src = fData.frame;
+              if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
+                const activeConvId = getActiveCallConvId();
+                if (activeConvId) {
+                  state.chatSocket.send(JSON.stringify({
+                    type: 'webrtc_signal',
+                    action: 'media_video',
+                    conversation_id: activeConvId,
+                    frame: fData.frame,
+                    is_screen: true
+                  }));
+                }
+              }
+            }
+          } catch (fe) {
+          } finally {
+            fetchingFrame = false;
+          }
+        }, 150);
+      } catch (nativeErr) {
+        showToast("Không thể chia sẻ màn hình: " + (nativeErr.message || nativeErr));
+        return;
+      }
+    }
+
+    state.isScreenSharing = true;
+    if (btn) btn.classList.add('screen-share-active');
+
+    // Nếu đang dùng getDisplayMedia mà không có kết nối WebRTC trực tiếp (hoặc đang chạy Socket Relay) -> bật vòng lặp gửi khung từ localVideo
+    const pcConnected = state.peerConnection &&
+      (state.peerConnection.iceConnectionState === 'connected' || state.peerConnection.iceConnectionState === 'completed');
+    if (startedWithBrowser && (state.callRelayActive || !pcConnected)) {
+      if (!state.callRelayActive) {
+        startSocketCallMediaRelay(true);
+      } else {
+        startSocketVideoRelayLoop();
+      }
+    }
+
+    if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
+      const activeConvId = getActiveCallConvId();
+      state.chatSocket.send(JSON.stringify({
+        type: 'webrtc_signal',
+        action: 'screen_share_start',
+        conversation_id: activeConvId,
+        sender_name: state.currentUser?.display_name || 'Đối phương'
+      }));
+    }
+
+    if (videoStage && !document.getElementById('screenShareIndicatorPill')) {
+      const pill = document.createElement('div');
+      pill.id = 'screenShareIndicatorPill';
+      pill.className = 'screen-share-indicator-pill';
+      pill.innerHTML = '<span class="pulse-dot"></span> Đang chia sẻ màn hình máy tính';
+      videoStage.appendChild(pill);
+    }
+
+    showToast("🖥️ Đang chia sẻ màn hình của bạn!");
   }
 }
 
@@ -4280,22 +6199,43 @@ function clearNetworkLogs() {
 // ==============================================================================
 
 document.addEventListener('DOMContentLoaded', () => {
+  function updateThemeIcons(isDark) {
+    const sun = document.getElementById('railThemeIconSun');
+    const moon = document.getElementById('railThemeIconMoon');
+    if (sun && moon) {
+      sun.style.display = isDark ? 'block' : 'none';
+      moon.style.display = isDark ? 'none' : 'block';
+    }
+    const darkToggle = document.getElementById('toggleDarkMode');
+    if (darkToggle) darkToggle.checked = isDark;
+  }
+
   // Theme check
   const savedTheme = localStorage.getItem('zalo_dark_mode');
   if (savedTheme === 'true') {
     document.body.classList.add('dark-theme');
     state.darkMode = true;
-    const darkToggle = document.getElementById('toggleDarkMode');
-    if (darkToggle) darkToggle.checked = true;
+    updateThemeIcons(true);
+  } else {
+    updateThemeIcons(false);
   }
 
-  // Dark mode toggle listener
+  // 1-Click Dark Mode Toggle from Navigation Rail
+  document.getElementById('railThemeToggleBtn')?.addEventListener('click', () => {
+    state.darkMode = !state.darkMode;
+    document.body.classList.toggle('dark-theme', state.darkMode);
+    localStorage.setItem('zalo_dark_mode', state.darkMode ? 'true' : 'false');
+    updateThemeIcons(state.darkMode);
+  });
+
+  // Dark mode toggle listener (Inside Settings Modal)
   const darkToggle = document.getElementById('toggleDarkMode');
   if (darkToggle) {
     darkToggle.onchange = (e) => {
       state.darkMode = e.target.checked;
       document.body.classList.toggle('dark-theme', state.darkMode);
       localStorage.setItem('zalo_dark_mode', state.darkMode ? 'true' : 'false');
+      updateThemeIcons(state.darkMode);
     };
   }
 
@@ -4484,7 +6424,7 @@ document.addEventListener('DOMContentLoaded', () => {
         resultArea.innerHTML = `
           <div class="phone-search-tip">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-            <span>Nhập số điện thoại để tìm kiếm bạn bè trên Zalo</span>
+            <span>Nhập số điện thoại để tìm kiếm bạn bè trên VKU NetChat</span>
           </div>
         `;
       }
@@ -4523,9 +6463,20 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Conversation Search input
-  document.getElementById('conversationSearchInput')?.addEventListener('input', (e) => {
-    loadConversations(e.target.value.trim());
-  });
+  const convSearchInput = document.getElementById('conversationSearchInput');
+  if (convSearchInput) {
+    convSearchInput.addEventListener('input', (e) => {
+      loadConversations(e.target.value.trim());
+    });
+    convSearchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        const val = convSearchInput.value.trim();
+        if (val) {
+          openNewChatModalWithQuery(val);
+        }
+      }
+    });
+  }
 
   // Chat input Enter to send & Ctrl+V Paste Images
   const chatInput = document.getElementById('chatInputText');
@@ -4547,7 +6498,7 @@ document.addEventListener('DOMContentLoaded', () => {
           const file = items[i].getAsFile();
           if (file) {
             e.preventDefault();
-            uploadImageMessage(file);
+            handleSelectedImageForPreview(file);
             return;
           }
         }
@@ -4594,8 +6545,8 @@ document.addEventListener('DOMContentLoaded', () => {
       if (files && files.length > 0) {
         for (let i = 0; i < files.length; i++) {
           const file = files[i];
-          if (file.type && file.type.startsWith('image/')) {
-            uploadImageMessage(file);
+          if (file.type && (file.type.startsWith('image/') || file.type.startsWith('video/'))) {
+            handleSelectedImageForPreview(file);
           } else {
             uploadDocFile(file);
           }
@@ -4609,10 +6560,12 @@ document.addEventListener('DOMContentLoaded', () => {
   // Attachments
   document.getElementById('imageFileInput')?.addEventListener('change', (e) => {
     if (e.target.files.length > 0) {
-      uploadImageMessage(e.target.files[0]);
+      handleSelectedImageForPreview(e.target.files[0]);
       e.target.value = '';
     }
   });
+
+  document.getElementById('btnCancelAttachedImage')?.addEventListener('click', clearAttachedImagePreview);
 
   document.getElementById('docFileInput')?.addEventListener('change', (e) => {
     if (e.target.files.length > 0) {
@@ -4650,6 +6603,21 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btnOpenCreateTask')?.addEventListener('click', () => openModal('createTaskModal'));
   document.getElementById('btnSubmitCreateTask')?.addEventListener('click', submitCreateTask);
 
+  // Location Sharing (GPS / Mini Map)
+  document.getElementById('btnLocation')?.addEventListener('click', openLocationModal);
+  document.getElementById('btnGetGPSLocation')?.addEventListener('click', getCurrentGPSLocation);
+  document.getElementById('btnConfirmSendLocation')?.addEventListener('click', sendLocationMessage);
+  document.getElementById('locationLatInput')?.addEventListener('input', () => {
+    const lat = document.getElementById('locationLatInput')?.value;
+    const lng = document.getElementById('locationLngInput')?.value;
+    if (lat && lng) updateLocationPreviewMap(lat, lng);
+  });
+  document.getElementById('locationLngInput')?.addEventListener('input', () => {
+    const lat = document.getElementById('locationLatInput')?.value;
+    const lng = document.getElementById('locationLngInput')?.value;
+    if (lat && lng) updateLocationPreviewMap(lat, lng);
+  });
+
   // Phase 3: Typing Indicator Listener
   document.getElementById('chatInputText')?.addEventListener('input', handleTypingInput);
 
@@ -4665,6 +6633,10 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('activeCallModal').style.display = 'none';
   });
   document.getElementById('btnSwapVideo')?.addEventListener('click', toggleSwapVideo);
+  document.getElementById('localVideoPip')?.addEventListener('click', (e) => {
+    if (!e.target.closest('#btnSwapVideo')) toggleSwapVideo();
+  });
+  document.getElementById('remoteVideo')?.addEventListener('dblclick', toggleFullscreenCall);
   document.getElementById('btnToggleFullscreen')?.addEventListener('click', toggleFullscreenCall);
 
   // WebRTC Incoming Call Modal Controls
@@ -4701,6 +6673,15 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('networkLatencyBadge')?.addEventListener('click', openNetworkInspectorModal);
   document.getElementById('btnSendManualPing')?.addEventListener('click', sendManualPing);
   document.getElementById('btnClearNetLogs')?.addEventListener('click', clearNetworkLogs);
+
+  // Khôi phục Cấu hình IP và Port đã lưu (Luôn giữ mặc định Socket TCP là 5555)
+  const savedIp = localStorage.getItem('vku_server_ip') || localStorage.getItem('zalo_server_ip') || '127.0.0.1';
+  let savedPort = localStorage.getItem('vku_server_port') || localStorage.getItem('zalo_server_port');
+  if (!savedPort || savedPort === '48000' || savedPort === '8000' || savedPort === window.location.port) {
+    savedPort = '5555';
+  }
+  if (document.getElementById('authServerIp')) document.getElementById('authServerIp').value = savedIp;
+  if (document.getElementById('authServerPort')) document.getElementById('authServerPort').value = savedPort;
 });
 
 

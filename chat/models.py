@@ -139,11 +139,13 @@ class Message(models.Model):
     MESSAGE_TYPES = [
         ('text', 'Văn bản'),
         ('image', 'Hình ảnh'),
+        ('video', 'Video'),
         ('audio', 'Tin nhắn thoại'),
         ('file', 'Tệp tin'),
         ('code', 'Đoạn mã lập trình'),
         ('call', 'Lịch sử cuộc gọi'),
         ('system', 'Hệ thống'),
+        ('location', 'Vị trí địa lý'),
     ]
 
     conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name='messages')
@@ -156,6 +158,9 @@ class Message(models.Model):
     code_language = models.CharField(max_length=50, blank=True, default='java', verbose_name="Ngôn ngữ code")
     call_duration = models.IntegerField(default=0, verbose_name="Thời lượng cuộc gọi (giây)")
     call_status = models.CharField(max_length=30, blank=True, default='completed', verbose_name="Trạng thái cuộc gọi (completed/missed/rejected)")
+    latitude = models.FloatField(null=True, blank=True, verbose_name="Vĩ độ")
+    longitude = models.FloatField(null=True, blank=True, verbose_name="Kinh độ")
+    location_address = models.CharField(max_length=255, blank=True, verbose_name="Địa chỉ vị trí")
     is_recalled = models.BooleanField(default=False, verbose_name="Đã thu hồi")
     deleted_by = models.ManyToManyField(User, blank=True, related_name='deleted_messages', verbose_name="Người đã xóa tin nhắn")
     reply_to = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='replies', verbose_name="Trả lời tin nhắn")
@@ -213,4 +218,60 @@ class Task(models.Model):
 
     def __str__(self):
         return f"{self.title} ({'Đã xong' if self.done else 'Đang làm'})"
+
+
+class Friendship(models.Model):
+    user1 = models.ForeignKey(User, on_delete=models.CASCADE, related_name='friendships1', db_column='user1_id')
+    user2 = models.ForeignKey(User, on_delete=models.CASCADE, related_name='friendships2', db_column='user2_id')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'chat_friendship'
+        unique_together = ('user1', 'user2')
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.user1.username} - {self.user2.username}"
+
+    @classmethod
+    def are_friends(cls, u1, u2):
+        return cls.objects.filter(
+            models.Q(user1=u1, user2=u2) | models.Q(user1=u2, user2=u1)
+        ).exists()
+
+    @classmethod
+    def make_friends(cls, u1, u2):
+        if not cls.are_friends(u1, u2) and u1.id != u2.id:
+            uid1, uid2 = min(u1.id, u2.id), max(u1.id, u2.id)
+            usr1 = u1 if u1.id == uid1 else u2
+            usr2 = u2 if u2.id == uid2 else u1
+            cls.objects.get_or_create(user1=usr1, user2=usr2)
+
+    @classmethod
+    def get_friend_ids(cls, user):
+        f1 = cls.objects.filter(user1=user).values_list('user2_id', flat=True)
+        f2 = cls.objects.filter(user2=user).values_list('user1_id', flat=True)
+        return list(f1) + list(f2)
+
+
+class FriendRequest(models.Model):
+    STATUS_CHOICES = [
+        ('pending', 'Chờ đồng ý'),
+        ('accepted', 'Đã đồng ý'),
+        ('rejected', 'Đã từ chối'),
+    ]
+
+    sender = models.ForeignKey(User, on_delete=models.CASCADE, related_name='sent_friend_requests', db_column='sender_id')
+    receiver = models.ForeignKey(User, on_delete=models.CASCADE, related_name='received_friend_requests', db_column='receiver_id')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'chat_friendrequest'
+        unique_together = ('sender', 'receiver')
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.sender.username} -> {self.receiver.username} ({self.status})"
 

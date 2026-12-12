@@ -8,38 +8,25 @@ Dự án bài tập lớn môn **Lập trình Mạng (LTM)**: Xây dựng hệ t
 
 ```
 BaiTapGK/
+├── server_gui.py       # 🛡️ Giao diện Đồ họa Quản trị Máy chủ Server GUI (PyQt6)
+├── server.py           # ⚙️ Máy chủ TCP Socket Server lõi kết nối PostgreSQL
+├── client_gui.py       # 🖥️ Giao diện Desktop Client PyQt6 kết nối Socket TCP thuần
+├── client_desktop.py   # 💻 Zalo Desktop Native App Window (Giao diện Zalo PC độc lập)
+├── run_desktop.py      # 💬 Khởi chạy trọn bộ Zalo Desktop (TCP Socket + WebRTC + Desktop Window)
 ├── run_web.py          # 🚀 Khởi chạy nhanh Zalo Web (Auto-migration & Daphne ASGI Server)
-├── manage.py           # ⚙️ Django CLI Management
-├── zalo_project/       # 🛠️ Cấu hình Django Backend
-│   ├── settings.py     # Cấu hình PostgreSQL / SQLite Fallback, Channels, CORS, REST Framework
-│   ├── asgi.py         # Cấu hình ASGI ProtocolTypeRouter (HTTP & WebSocket Channels)
-│   ├── wsgi.py         # Cấu hình WSGI tiêu chuẩn
-│   └── urls.py         # Routing URL cấp cao nhất của hệ thống
-├── chat/               # 💬 Ứng dụng Chat Core
-│   ├── models.py       # CSDL: UserProfile, Conversation, ConversationMember, Message, Task, MessageReaction
-│   ├── views.py        # Logic API REST & View giao diện chính
-│   ├── consumers.py    # WebSocket Consumer: Realtime Chat, Presence, Typing, WebRTC Signaling
-│   ├── routing.py      # Định tuyến WebSocket (/ws/chat/<conv_id>/)
-│   ├── serializers.py  # Chuyển đổi dữ liệu JSON REST API
-│   ├── authentication.py # CsrfExemptSessionAuthentication
-│   └── urls.py         # Định tuyến API chi tiết
-├── templates/          # 🎨 Giao diện HTML5 chuẩn Zalo Web
-│   ├── index.html      # Giao diện chính Zalo Web (Rail, Sidebar, Chat, Info Drawer, WebRTC Call Modal)
-│   └── auth.html       # Giao diện Đăng nhập / Đăng ký chuyên biệt
-├── static/             # 💅 CSS Zalo pixel-perfect & JS điều khiển
-│   ├── css/zalo.css    # Hệ thống CSS Zalo chuẩn xác & Dark Theme hiện đại
-│   └── js/zalo.js      # Client logic: WebSocket, WebRTC P2P, Web Audio, Uploads, Emojis, To-do
-├── database/           # 🗄️ Cơ sở dữ liệu & Schema DDL
-│   ├── schema.sql      # Định nghĩa cấu trúc DDL 7 bảng CSDL chuẩn SQL/PostgreSQL
-│   ├── zalo_chat.sql   # File SQL dump sạch sẽ (DDL + dữ liệu tài khoản và Cloud mẫu)
-│   └── README.md       # Tài liệu kiến trúc lưu trữ dữ liệu bền vững
-├── seed_data.py        # 🌱 Khởi tạo dữ liệu mẫu 100% giống ảnh chụp Zalo Web
-├── test_zalo_api.py    # 🧪 Bộ kiểm thử tự động 23/23 tính năng Web API
-├── test_websocket_webrtc.py # 🚀 Bộ kiểm thử tự động WebSocket Channels & WebRTC Signaling
 ├── protocol.py         # 📦 Định nghĩa giao thức truyền tin TCP Socket (Length-Prefixed Framing)
-├── server.py           # ⚙️ TCP Multi-threaded Chat Room Server lõi
-├── client_cli.py       # 💻 TCP Chat Client Giao diện Dòng lệnh (CLI)
-└── test_chat.py        # 🧪 Bộ kiểm thử tự động Socket TCP Client - Server
+├── view_db.py          # 📊 Script xem nhanh thông tin CSDL PostgreSQL/SQLite
+├── seed_data.py        # 🌱 Khởi tạo dữ liệu mẫu tài khoản và tin nhắn
+├── manage.py           # ⚙️ Django CLI Management
+├── requirements.txt    # 📋 Danh sách thư viện phụ thuộc
+├── zalo_project/       # 🛠️ Cấu hình Django Backend (Settings, ASGI, WSGI, URLs)
+├── chat/               # 💬 Ứng dụng Chat Core (Models, Views, Consumers, Routing)
+├── database/           # 🗄️ Cơ sở dữ liệu & Schema DDL (PostgreSQL DDL & SQL Dump)
+├── docs/               # 📑 Báo cáo Đồ án môn học (.docx & hướng dẫn chỉnh sửa)
+├── templates/          # 🎨 Giao diện HTML5 chuẩn Zalo Web
+├── static/             # 💅 CSS Zalo pixel-perfect & JS điều khiển WebRTC
+├── tests/              # 🧪 Toàn bộ bộ kiểm thử tự động (Unit Test, Flow, WebRTC, API)
+└── media/              # 📁 Lưu trữ tệp tin tải lên (Avatars, Covers, Attachments)
 ```
 
 ---
@@ -71,10 +58,14 @@ BaiTapGK/
 - **Xóa tin nhắn phía tôi (Delete for me)**: Ẩn tin nhắn chỉ ở phía người dùng thực hiện mà không ảnh hưởng tới đối phương.
 - **Trả lời tin nhắn (Reply / Quote)**: Trích dẫn nội dung tin nhắn gốc kèm tên người gửi khi phản hồi.
 
-### 👥 4. Danh Bạ & Quản Lý Hội Thoại (Contacts & Conversations)
-- **Tab Danh bạ**: Xem danh sách bạn bè kèm trạng thái online, số điện thoại; nút **"Nhắn tin"** 1-chạm mở ngay chat 1-1.
-- **Bắt đầu trò chuyện mới**: Tìm kiếm theo tên, username hoặc số điện thoại.
-- **Tạo nhóm chat mới**: Đặt tên nhóm, tích chọn nhiều thành viên từ danh sách.
+### 👥 4. Danh Bạ & Quản Lý Kết Bạn (Contacts & Friend Requests)
+- **Quản lý bạn bè thực sự**: Chỉ người dùng đã kết bạn mới hiển thị trong danh bạ bạn bè.
+- **Tìm bạn mới**: Tìm kiếm qua Số điện thoại hoặc Tên tài khoản (Username).
+- **Gửi & Phản hồi lời mời kết bạn**:
+  - Gửi lời mời kết bạn với thông báo đẩy thời gian thực qua WebSocket cá nhân (`user_<id>`).
+  - Hộp thông báo "Lời mời kết bạn" với 2 nút: **Đồng ý** hoặc **Từ chối**.
+  - Khi đồng ý, tự động thiết lập quan hệ bạn bè 2 chiều và mở ngay cuộc trò chuyện 1-1.
+- **Tạo nhóm chat mới**: Đặt tên nhóm, tích chọn nhiều thành viên từ danh sách bạn bè.
 - **Bộ lọc & Phân loại**:
   - Tab "Ưu tiên" / "Khác"
   - Bộ lọc: *Tất cả*, *Chỉ nhóm chat*, *Tin nhắn 1-1*, *Chưa đọc*
@@ -103,6 +94,13 @@ BaiTapGK/
 - Bật/tắt âm thanh chuông thông báo Web Audio.
 - Xem thông tin cấu hình máy chủ, database và uptime.
 
+### 🖥️ 9. Ứng Dụng Zalo Desktop (Desktop Client)
+- **Zalo Desktop Launcher (`run_desktop.py`)**: Tự động bật máy chủ Socket TCP (:5555), máy chủ Daphne ASGI (:8000) và mở giao diện Desktop.
+- **Cửa sổ ứng dụng độc lập (`client_desktop.py`)**: Chạy cửa sổ Native Desktop Zalo PC không thanh URL, không tab trình duyệt, hỗ trợ đa Profile cho nhiều tài khoản test song song.
+- **Client GUI Socket TCP (`client_gui.py`)**: Giao diện Desktop thuần viết bằng **PyQt6**, giao tiếp 100% qua Socket TCP (`protocol.py`) kết nối trực tiếp `server.py`, đồng bộ CSDL PostgreSQL.
+- **Cửa sổ Cuộc gọi Video độc lập (`call_window.html`)**: Mở cửa sổ riêng biệt để truyền luồng Video/Audio Camera WebRTC P2P khi thực hiện gọi điện từ ứng dụng Desktop.
+- **Cấu hình IP / Port linh hoạt**: Form đăng nhập cho phép cấu hình trực tiếp IP và Cổng của máy chủ trong mạng LAN.
+
 ---
 
 ## 3. Cấu Hình Cơ Sở Dữ Liệu (PostgreSQL & SQLite Fallback)
@@ -122,13 +120,40 @@ export DB_PORT="5432"
 
 ## 4. Hướng Dẫn Khởi Chạy
 
-### Cách 1: Chạy bằng script tiện ích (Khuyên dùng)
+### Cách 1: Khởi chạy Máy Chủ Có Giao Diện (Server GUI - Khuyên dùng khi báo cáo)
+```bash
+python3 server_gui.py
+```
+> Bật ngay **Bảng Quản Trị Máy Chủ Đồ Họa (Server GUI)**:
+> - Nút **Khởi động / Dừng** đồng thời TCP Socket Server (:5555) và Web Server (:8000).
+> - Xem danh sách Client đang kết nối thời gian thực, địa chỉ IP, Cổng, kèm nút **Kick**.
+> - Khung xem Live Log mạng thời gian thực, có màu sắc rõ ràng.
+> - Tính năng **Phát thông báo khẩn (Broadcast)** từ Server tới toàn bộ Client.
+> - Các nút tắt mở nhanh Zalo Web, Django Admin và Client Chat Desktop (PyQt6).
+
+### Cách 2: Chạy Zalo Desktop (Native App Window)
+```bash
+python3 run_desktop.py
+```
+> Tự động khởi chạy trọn gói hệ thống máy chủ và bật ngay Cửa sổ Ứng dụng Zalo Desktop.
+> Để mở thêm Client thứ 2 trên cùng máy để test chat/gọi video: `python3 client_desktop.py 2`
+
+### Cách 3: Chạy Client Desktop PyQt6 (Socket TCP Thuần)
+```bash
+# Bước 1: Khởi động TCP Server (Terminal hoặc Server GUI)
+python3 server.py
+
+# Bước 2: Mở giao diện Desktop Client PyQt6
+python3 client_gui.py
+```
+
+### Cách 4: Chạy Zalo Web Browser
 ```bash
 python3 run_web.py
 ```
 Script sẽ tự động kiểm tra migrations, kích hoạt Daphne ASGI Server hỗ trợ cả HTTP REST API và WebSocket Channels tại `http://127.0.0.1:8000/`.
 
-### Cách 2: Khởi chạy chuẩn Django
+### Cách 4: Khởi chạy chuẩn Django
 ```bash
 python3 manage.py migrate
 python3 seed_data.py          # Khởi tạo dữ liệu mẫu (nếu lần đầu chạy)
@@ -138,10 +163,10 @@ python3 manage.py runserver 0.0.0.0:8000
 Mở trình duyệt và truy cập:
 👉 **http://127.0.0.1:8000/**
 
-### Tài khoản mẫu (Mật khẩu chung: `123456`)
+### Tài khoản mẫu (Mật khẩu chung: `123456` hoặc `password123`)
 - `quan`: Phạm Huỳnh Quân (Sinh viên VKU)
+- `bao`: Lê Phú Bảo
 - `camnt`: Cô Camnt (Giảng viên LTM)
-- `bao`: Bảo
 - `phuc`: Nguyễn Hoàng Phúc
 - `admin`: Quản trị viên (Mật khẩu: `admin123`)
 
@@ -149,22 +174,28 @@ Mở trình duyệt và truy cập:
 
 ## 5. Kiểm Thử Tự Động Toàn Diện (Automated Testing)
 
-Hệ thống đi kèm 3 bộ kiểm thử tự động độc lập kiểm tra 100% các thành phần của đề tài:
+Hệ thống đi kèm 4 bộ kiểm thử tự động độc lập đặt gọn gàng trong thư mục `tests/`:
 
 ### 1. Kiểm thử REST API Web (23/23 bài test)
 ```bash
-python3 test_zalo_api.py
+python3 tests/test_zalo_api.py
 ```
 *Kiểm tra Đăng ký, Đăng nhập, Hồ sơ, Gửi tin nhắn đa phương tiện, Ghim/Bỏ ghim, Thả cảm xúc, Thu hồi, Xóa tin nhắn, Cloud, Danh bạ, Giao việc, Tìm kiếm.*
 
 ### 2. Kiểm thử WebSocket Channels & WebRTC P2P (8 bài test)
 ```bash
-python3 test_websocket_webrtc.py
+python3 tests/test_websocket_webrtc.py
 ```
 *Kiểm tra Kết nối WebSocket hai chiều, Presence Online, Gửi nhận tin nhắn 0ms, Typing Indicator, WebRTC Signaling (Call Request/Accept, SDP Offer/Answer, ICE Candidate), Thu hồi tin nhắn realtime, Đồng bộ Call Log.*
 
-### 3. Kiểm thử TCP Socket Server & Protocol (Độc lập)
+### 3. Kiểm thử Tích hợp Desktop Client Socket TCP + PostgreSQL
 ```bash
-python3 test_chat.py
+python3 tests/test_desktop_flow.py
+```
+*Kiểm tra Xác thực đăng nhập qua Socket TCP với dữ liệu PostgreSQL, tải danh sách hội thoại và đồng bộ lịch sử tin nhắn.*
+
+### 4. Kiểm thử TCP Socket Server & Protocol (Độc lập)
+```bash
+python3 tests/test_chat.py
 ```
 *Kiểm tra Giao thức TCP Socket tầng ứng dụng, Multi-threading, Broadcast, Private Message, Length-Prefixed Framing.*
