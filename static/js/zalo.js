@@ -4764,31 +4764,42 @@ function startSocketCallMediaRelay(isVideo) {
     console.warn("[Call Relay] Lỗi khởi tạo luồng âm thanh Socket:", e);
   }
 
-  // 2. Nếu là cuộc gọi Video -> nén khung hình JPEG từ localVideo (320x240, ~9 FPS) gửi qua Socket TCP
-  if (isVideo) {
-    const relayCanvas = document.createElement('canvas');
-    relayCanvas.width = 320;
-    relayCanvas.height = 240;
-    const rCtx = relayCanvas.getContext('2d');
-
-    state.callVideoInterval = setInterval(() => {
-      if (!state.callRelayActive || state.isCamOff) return;
-      if (!state.chatSocket || state.chatSocket.readyState !== WebSocket.OPEN) return;
-      const activeConvId = getActiveCallConvId();
-      const localVideo = document.getElementById('localVideo');
-      if (!activeConvId || !localVideo || localVideo.readyState < 2) return;
-      try {
-        rCtx.drawImage(localVideo, 0, 0, relayCanvas.width, relayCanvas.height);
-        const frameDataUrl = relayCanvas.toDataURL('image/jpeg', 0.45);
-        state.chatSocket.send(JSON.stringify({
-          type: 'webrtc_signal',
-          action: 'media_video',
-          conversation_id: activeConvId,
-          frame: frameDataUrl
-        }));
-      } catch (e) {}
-    }, 115);
+  // 2. Nén khung hình JPEG từ localVideo gửi qua Socket TCP (hỗ trợ cả Camera & Chia sẻ màn hình)
+  if (isVideo || state.isScreenSharing) {
+    startSocketVideoRelayLoop();
   }
+}
+
+function startSocketVideoRelayLoop() {
+  if (state.callVideoInterval) return;
+  const relayCanvas = document.createElement('canvas');
+  const rCtx = relayCanvas.getContext('2d');
+
+  state.callVideoInterval = setInterval(() => {
+    if (!state.callRelayActive) return;
+    if (!state.isScreenSharing && state.isCamOff) return;
+    if (!state.chatSocket || state.chatSocket.readyState !== WebSocket.OPEN) return;
+    const activeConvId = getActiveCallConvId();
+    const localVideo = document.getElementById('localVideo');
+    if (!activeConvId || !localVideo || localVideo.readyState < 2) return;
+    try {
+      const targetW = state.isScreenSharing ? 640 : 320;
+      const targetH = state.isScreenSharing ? 360 : 240;
+      if (relayCanvas.width !== targetW || relayCanvas.height !== targetH) {
+        relayCanvas.width = targetW;
+        relayCanvas.height = targetH;
+      }
+      rCtx.drawImage(localVideo, 0, 0, targetW, targetH);
+      const frameDataUrl = relayCanvas.toDataURL('image/jpeg', state.isScreenSharing ? 0.55 : 0.45);
+      state.chatSocket.send(JSON.stringify({
+        type: 'webrtc_signal',
+        action: 'media_video',
+        conversation_id: activeConvId,
+        frame: frameDataUrl,
+        is_screen: !!state.isScreenSharing
+      }));
+    } catch (e) {}
+  }, 115);
 }
 
 function handleIncomingRelayAudio(data) {
@@ -4829,7 +4840,8 @@ function handleIncomingRelayAudio(data) {
 }
 
 function handleIncomingRelayVideo(data) {
-  if (!data || !data.frame || state.peerCamOff) return;
+  if (!data || !data.frame) return;
+  if (state.peerCamOff && !data.is_screen) return;
   const stage = document.getElementById('callVideoStage');
   const avatarStage = document.getElementById('callAvatarStage');
   const remoteVideo = document.getElementById('remoteVideo');
@@ -4842,6 +4854,7 @@ function handleIncomingRelayVideo(data) {
     relayImg.style.cssText = 'position:absolute; inset:0; width:100%; height:100%; object-fit:cover; z-index:1; background:#000;';
     stage.insertBefore(relayImg, stage.firstChild);
   }
+  relayImg.style.objectFit = data.is_screen ? 'contain' : 'cover';
   relayImg.src = data.frame;
   relayImg.style.display = 'block';
   if (remoteVideo) remoteVideo.style.display = 'none';
@@ -5249,12 +5262,16 @@ async function handleWebRTCSignalMessage(data) {
     showToast(`Đối phương đã ${state.peerCamOff ? 'tắt' : 'bật'} camera.`);
   } else if (action === 'screen_share_start') {
     const remoteVideo = document.getElementById('remoteVideo');
+    const relayImg = document.getElementById('remoteRelayVideo');
     const avatarStage = document.getElementById('callAvatarStage');
     if (state.isSwappedVideo) {
       toggleSwapVideo();
     }
     state.peerCamOff = false;
-    if (remoteVideo) {
+    if (relayImg && state.callRelayActive) {
+      relayImg.style.objectFit = 'contain';
+      relayImg.style.display = 'block';
+    } else if (remoteVideo) {
       remoteVideo.classList.add('screen-share');
       remoteVideo.style.display = 'block';
       remoteVideo.play().catch(e => {});
@@ -5274,9 +5291,11 @@ async function handleWebRTCSignalMessage(data) {
     }
   } else if (action === 'screen_share_stop') {
     const remoteVideo = document.getElementById('remoteVideo');
+    const relayImg = document.getElementById('remoteRelayVideo');
     const pill = document.getElementById('remoteScreenSharePill');
     if (pill) pill.remove();
     if (remoteVideo) remoteVideo.classList.remove('screen-share');
+    if (relayImg) relayImg.style.objectFit = 'cover';
     showToast("Đối phương đã dừng chia sẻ màn hình.");
   } else if (action === 'call_end') {
     showToast("Cuộc gọi đã kết thúc.");
@@ -5524,6 +5543,15 @@ function endWebRTCCall(sendSignal = true) {
     state.peerConnection = null;
   }
 
+  if (state.screenStream) {
+    state.screenStream.getTracks().forEach(t => t.stop());
+    state.screenStream = null;
+  }
+  state.isScreenSharing = false;
+  document.getElementById('btnToggleScreenShare')?.classList.remove('screen-share-active');
+  document.getElementById('screenShareIndicatorPill')?.remove();
+  document.getElementById('remoteScreenSharePill')?.remove();
+
   if (state.localStream) {
     state.localStream.getTracks().forEach(t => t.stop());
     state.localStream = null;
@@ -5583,9 +5611,9 @@ function endWebRTCCall(sendSignal = true) {
 // 11.4 WEBRTC SCREEN SHARING, GROUP MANAGEMENT & NETWORK INSPECTOR FUNCTIONS
 // ==============================================================================
 
-// 1. WebRTC Screen Sharing (2.1)
+// 1. WebRTC & Socket TCP Relay Screen Sharing (2.1)
 async function toggleScreenShare() {
-  if (!state.peerConnection) {
+  if (!state.peerConnection && !state.callRelayActive && !state.callConnected) {
     showToast("Cuộc gọi chưa được kết nối!");
     return;
   }
@@ -5593,6 +5621,7 @@ async function toggleScreenShare() {
   const btn = document.getElementById('btnToggleScreenShare');
   const videoStage = document.getElementById('callVideoStage');
   const localVideo = document.getElementById('localVideo');
+  const localPip = document.getElementById('localVideoPip');
 
   if (state.isScreenSharing) {
     // Stop sharing
@@ -5605,18 +5634,23 @@ async function toggleScreenShare() {
     const existingPill = document.getElementById('screenShareIndicatorPill');
     if (existingPill) existingPill.remove();
 
-    // Revert video track to camera track
+    // Revert video track to camera track (WebRTC & Socket Relay)
     if (state.localStream) {
-      const camTrack = state.localStream.getVideoTracks()[0];
-      const videoSender = state.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
-      if (videoSender && camTrack) {
-        await videoSender.replaceTrack(camTrack);
+      if (state.peerConnection) {
+        const camTrack = state.localStream.getVideoTracks()[0];
+        const videoSender = state.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
+        if (videoSender && camTrack) {
+          await videoSender.replaceTrack(camTrack);
+        }
       }
-      if (localVideo) localVideo.srcObject = state.localStream;
+      if (localVideo) {
+        localVideo.srcObject = state.localStream;
+        localVideo.play().catch(() => {});
+      }
     }
 
     if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
-      const activeConvId = state.currentConversationId || state.pendingIncomingSignal?.conversation_id;
+      const activeConvId = getActiveCallConvId();
       state.chatSocket.send(JSON.stringify({
         type: 'webrtc_signal',
         action: 'screen_share_stop',
@@ -5626,6 +5660,10 @@ async function toggleScreenShare() {
     showToast("Đã dừng chia sẻ màn hình.");
   } else {
     // Start screen sharing
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      showToast("Thiết bị/WebView này không hỗ trợ chia sẻ màn hình!");
+      return;
+    }
     try {
       const screenStream = await navigator.mediaDevices.getDisplayMedia({
         video: { cursor: 'always' },
@@ -5640,22 +5678,35 @@ async function toggleScreenShare() {
         }
       };
 
-      const videoSender = state.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
-      if (videoSender) {
-        await videoSender.replaceTrack(screenTrack);
-      } else {
-        state.peerConnection.addTrack(screenTrack, screenStream);
+      if (state.peerConnection) {
+        const videoSender = state.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
+        if (videoSender) {
+          await videoSender.replaceTrack(screenTrack);
+        } else {
+          state.peerConnection.addTrack(screenTrack, screenStream);
+        }
       }
 
+      if (localPip) localPip.style.display = 'block';
       if (localVideo) {
         localVideo.srcObject = screenStream;
+        localVideo.play().catch(() => {});
       }
 
       state.isScreenSharing = true;
       if (btn) btn.classList.add('screen-share-active');
 
+      // Nếu đang dùng Socket TCP Relay -> đảm bảo vòng lặp gửi khung hình video đang chạy
+      if (state.callRelayActive || !state.peerConnection) {
+        if (!state.callRelayActive) {
+          startSocketCallMediaRelay(true);
+        } else {
+          startSocketVideoRelayLoop();
+        }
+      }
+
       if (state.chatSocket && state.chatSocket.readyState === WebSocket.OPEN) {
-        const activeConvId = state.currentConversationId || state.pendingIncomingSignal?.conversation_id;
+        const activeConvId = getActiveCallConvId();
         state.chatSocket.send(JSON.stringify({
           type: 'webrtc_signal',
           action: 'screen_share_start',

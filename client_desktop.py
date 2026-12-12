@@ -92,13 +92,17 @@ class ZaloTCPClient:
         """Mở kết nối TCP Socket tới Server trên cổng 5555."""
         try:
             print(f"[*] Đang kết nối TCP Socket tới Máy chủ {self.server_host}:{self.server_port}...")
-            self.tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.tcp_sock.connect((self.server_host, self.server_port))
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(4.0)
+            sock.connect((self.server_host, self.server_port))
+            sock.settimeout(None)
+            self.tcp_sock = sock
             self.is_connected = True
+            self.is_reconnecting = False
             print(f"✅ Đã kết nối thành công tới TCP Socket Server ({self.server_host}:{self.server_port})!")
 
-            # Luồng nhận gói tin TCP ngầm từ Server
-            t = threading.Thread(target=self._recv_loop, daemon=True)
+            # Luồng nhận gói tin TCP ngầm gắn riêng với socket này (tránh luồng cũ tắt nhầm socket mới)
+            t = threading.Thread(target=self._recv_loop, args=(sock,), daemon=True)
             t.start()
 
             # Luồng nhịp tim (Keep-Alive Heartbeat Ping/Pong)
@@ -114,17 +118,18 @@ class ZaloTCPClient:
 
     def disconnect(self):
         """Đóng kết nối an toàn với socket shutdown."""
+        old_sock = self.tcp_sock
+        self.tcp_sock = None
         self.is_connected = False
-        if self.tcp_sock:
+        if old_sock:
             try:
-                self.tcp_sock.shutdown(socket.SHUT_RDWR)
+                old_sock.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
             try:
-                self.tcp_sock.close()
+                old_sock.close()
             except Exception:
                 pass
-            self.tcp_sock = None
 
     def ensure_connected(self, host: str | None = None, port: int | str | None = None) -> bool:
         """Đảm bảo kết nối TCP tới đúng IP và Port người dùng nhập trên giao diện."""
@@ -165,10 +170,10 @@ class ZaloTCPClient:
         return None
 
     def _heartbeat_loop(self):
-        """Luồng phát nhịp tim (Keep-Alive Ping/Pong) định kỳ 4.5s để đo RTT và giữ kết nối TCP."""
+        """Luồng phát nhịp tim (Keep-Alive Ping/Pong) định kỳ 4.5s sau khi đã đăng nhập."""
         while not self.should_stop:
             time.sleep(4.5)
-            if self.is_connected and self.tcp_sock:
+            if self.is_connected and self.tcp_sock and self.current_user:
                 try:
                     ping_pkt = {
                         "type": protocol.MSG_TYPE_PING,
@@ -191,14 +196,16 @@ class ZaloTCPClient:
             print(f"[*] [Tầng Mạng Auto-Reconnect] Thử kết nối lại TCP (lần #{attempts}) tới {self.server_host}:{self.server_port}...")
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(4.0)
                 s.connect((self.server_host, self.server_port))
+                s.settimeout(None)
                 self.tcp_sock = s
                 self.is_connected = True
                 self.is_reconnecting = False
                 print(f"✅ [Tầng Mạng] Đã kết nối lại TCP Socket Server thành công!")
 
-                # Khởi động lại luồng nhận
-                threading.Thread(target=self._recv_loop, daemon=True).start()
+                # Khởi động lại luồng nhận gắn đúng socket mới
+                threading.Thread(target=self._recv_loop, args=(s,), daemon=True).start()
 
                 # Tái đăng nhập tự động phục hồi phiên làm việc
                 if self.saved_credentials:
@@ -217,11 +224,12 @@ class ZaloTCPClient:
                 pass
         self.is_reconnecting = False
 
-    def _recv_loop(self):
-        """Vòng lặp nhận dữ liệu từ TCP Socket Server."""
-        while self.is_connected and self.tcp_sock:
+    def _recv_loop(self, sock: socket.socket | None = None):
+        """Vòng lặp nhận dữ liệu từ TCP Socket Server (gắn chặt với từng socket instance)."""
+        my_sock = sock or self.tcp_sock
+        while self.is_connected and self.tcp_sock is my_sock and my_sock:
             try:
-                packet = protocol.recv_packet(self.tcp_sock)
+                packet = protocol.recv_packet(my_sock)
                 if not packet:
                     break
 
@@ -527,11 +535,13 @@ class ZaloTCPClient:
             except Exception as e:
                 break
 
-        self.is_connected = False
-        print("[!] Đã ngắt kết nối với TCP Socket Server.")
-        if not self.should_stop and not self.is_reconnecting:
-            self.is_reconnecting = True
-            threading.Thread(target=self._auto_reconnect_loop, daemon=True).start()
+        # Chỉ đánh dấu mất kết nối và auto-reconnect nếu socket này vẫn là socket hiện hành
+        if self.tcp_sock is my_sock:
+            self.is_connected = False
+            print("[!] Đã ngắt kết nối với TCP Socket Server.")
+            if not self.should_stop and not self.is_reconnecting and self.current_user:
+                self.is_reconnecting = True
+                threading.Thread(target=self._auto_reconnect_loop, daemon=True).start()
 
     def _broadcast_to_ui(self, packet: dict):
         """Chuyển tiếp gói tin nhận được từ TCP Socket tới giao diện UI cục bộ."""
@@ -832,8 +842,12 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "username": username,
                 "password": password,
             }
-            # Gửi gói tin TCP tới server.py:5555
+            # Gửi gói tin TCP tới server.py:5555 (tự kết nối lại 1 lần nếu socket cũ vừa hết hạn trước khi đăng nhập)
             ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_LOGIN_ACK, timeout=5.0)
+            if ack is None:
+                self.client_bridge.disconnect()
+                if self.client_bridge.ensure_connected(req_host, req_port):
+                    ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_LOGIN_ACK, timeout=5.0)
             if ack and ack.get("status") == "OK":
                 self.client_bridge.saved_credentials = (username, password)
                 self.send_json({
