@@ -4747,13 +4747,15 @@ function startSocketCallMediaRelay(isVideo) {
       const source = ctx.createMediaStreamSource(state.localStream);
       const processor = ctx.createScriptProcessor(2048, 1, 1);
       const gain = ctx.createGain();
-      gain.gain.value = 0; // Tắt âm vọng tại chỗ
+      gain.gain.value = 0.00001; // Không bị trình duyệt tối ưu tắt onaudioprocess và hoàn toàn im lặng (-100dB)
 
       const srcRate = ctx.sampleRate || 44100;
       const dstRate = 8000;
       const ratio = srcRate / dstRate;
 
       processor.onaudioprocess = (ev) => {
+        // Luôn xóa sạch outputBuffer để tuyệt đối không phát ngược tiếng mic ra loa máy mình
+        try { ev.outputBuffer.getChannelData(0).fill(0); } catch (e) {}
         if (!state.callRelayActive || state.isMicMuted) return;
         if (!state.chatSocket || state.chatSocket.readyState !== WebSocket.OPEN) return;
         const activeConvId = getActiveCallConvId();
@@ -4810,7 +4812,7 @@ function startSocketVideoRelayLoop() {
     if (state.nativeScreenInterval) return; // Đang chia sẻ màn hình qua Native Python -> không gửi đè khung webcam
     const activeConvId = getActiveCallConvId();
     const localVideo = document.getElementById('localVideo');
-    if (!activeConvId || !localVideo || localVideo.readyState < 2) return;
+    if (!activeConvId || !localVideo || localVideo.readyState < 2 || !localVideo.videoWidth || !localVideo.videoHeight) return;
     try {
       const targetW = state.isScreenSharing ? 640 : 320;
       const targetH = state.isScreenSharing ? 360 : 240;
@@ -4833,6 +4835,7 @@ function startSocketVideoRelayLoop() {
 
 function handleIncomingRelayAudio(data) {
   if (!data || !data.pcm) return;
+  if (data.sender && state.currentUser && data.sender === state.currentUser.username) return;
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
@@ -4870,6 +4873,7 @@ function handleIncomingRelayAudio(data) {
 
 function handleIncomingRelayVideo(data) {
   if (!data || !data.frame) return;
+  if (data.sender && state.currentUser && data.sender === state.currentUser.username) return;
   if (state.peerCamOff && !data.is_screen) return;
   const stage = document.getElementById('callVideoStage');
   const avatarStage = document.getElementById('callAvatarStage');
@@ -4880,9 +4884,10 @@ function handleIncomingRelayVideo(data) {
   if (!relayImg) {
     relayImg = document.createElement('img');
     relayImg.id = 'remoteRelayVideo';
-    relayImg.style.cssText = 'position:absolute; inset:0; width:100%; height:100%; object-fit:cover; z-index:1; background:#000;';
+    relayImg.style.cssText = 'position:absolute; inset:0; width:100%; height:100%; object-fit:cover; z-index:11; background:#000;';
     stage.insertBefore(relayImg, stage.firstChild);
   }
+  relayImg.style.zIndex = '11';
   relayImg.style.objectFit = data.is_screen ? 'contain' : 'cover';
   relayImg.src = data.frame;
   relayImg.style.display = 'block';
@@ -4957,11 +4962,27 @@ async function startWebRTCCall(callType) {
   updateCallStageUI(peerName, peerAvatar, "Đang đổ chuông...", true);
 
   try {
+    // Mở khóa AudioContext phát loa ngay trong thao tác bấm nút (user gesture) để Chrome/Edge Windows không chặn âm thanh đến
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        if (!state.remoteAudioCtx || state.remoteAudioCtx.state === 'closed') {
+          state.remoteAudioCtx = new AudioCtx();
+          state.remoteAudioNextTime = 0;
+        }
+        if (state.remoteAudioCtx.state === 'suspended') state.remoteAudioCtx.resume().catch(() => {});
+      }
+    } catch (ae) {}
+
     const stream = await acquireMediaStream(isVideo, state.currentUser);
     state.localStream = stream;
     const localVideo = document.getElementById('localVideo');
     if (localVideo) {
-      localVideo.srcObject = stream;
+      // Chỉ gắn video track vào localVideo (KHÔNG gắn audio track) + muted=true để tuyệt đối không tự phát tiếng mic ra loa máy mình
+      localVideo.muted = true;
+      localVideo.volume = 0;
+      const vTracks = stream.getVideoTracks();
+      localVideo.srcObject = vTracks.length > 0 ? new MediaStream(vTracks) : null;
       localVideo.play().catch(() => {});
     }
 
@@ -5030,11 +5051,27 @@ async function acceptIncomingCall() {
   updateCallStageUI(callerName, callerAvatar, "Đang kết nối...", false);
 
   try {
+    // Mở khóa AudioContext phát loa ngay trong thao tác bấm nút (user gesture) để Chrome/Edge Windows không chặn âm thanh đến
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        if (!state.remoteAudioCtx || state.remoteAudioCtx.state === 'closed') {
+          state.remoteAudioCtx = new AudioCtx();
+          state.remoteAudioNextTime = 0;
+        }
+        if (state.remoteAudioCtx.state === 'suspended') state.remoteAudioCtx.resume().catch(() => {});
+      }
+    } catch (ae) {}
+
     const stream = await acquireMediaStream(isVideo, state.currentUser);
     state.localStream = stream;
     const localVideo = document.getElementById('localVideo');
     if (localVideo) {
-      localVideo.srcObject = stream;
+      // Chỉ gắn video track vào localVideo (KHÔNG gắn audio track) + muted=true để tuyệt đối không tự phát tiếng mic ra loa máy mình
+      localVideo.muted = true;
+      localVideo.volume = 0;
+      const vTracks = stream.getVideoTracks();
+      localVideo.srcObject = vTracks.length > 0 ? new MediaStream(vTracks) : null;
       localVideo.play().catch(() => {});
     }
 
@@ -5349,6 +5386,12 @@ function startCallTimer() {
 
 function toggleCallMic() {
   state.isMicMuted = !state.isMicMuted;
+  if (state.callAudioCtx && state.callAudioCtx.state === 'suspended') {
+    state.callAudioCtx.resume().catch(() => {});
+  }
+  if (state.remoteAudioCtx && state.remoteAudioCtx.state === 'suspended') {
+    state.remoteAudioCtx.resume().catch(() => {});
+  }
 
   // 1. Mute/unmute all local audio tracks
   if (state.localStream) {
@@ -5689,7 +5732,10 @@ async function toggleScreenShare() {
         }
       }
       if (localVideo) {
-        localVideo.srcObject = state.localStream;
+        localVideo.muted = true;
+        localVideo.volume = 0;
+        const vTracks = state.localStream.getVideoTracks();
+        localVideo.srcObject = vTracks.length > 0 ? new MediaStream(vTracks) : null;
         localVideo.play().catch(() => {});
       }
     }
@@ -5735,6 +5781,9 @@ async function toggleScreenShare() {
 
         if (localPip) localPip.style.display = 'block';
         if (localVideo) {
+          localVideo.muted = true;
+          localVideo.volume = 0;
+          localVideo.style.display = 'block';
           localVideo.srcObject = screenStream;
           localVideo.play().catch(() => {});
         }

@@ -185,19 +185,17 @@ class NativeScreenCapturer:
 
             cmd = [
                 "gst-launch-1.0", "-q",
-                "pipewiresrc", f"fd={pw_fd}", f"path={node_id}", "do-timestamp=true",
+                "pipewiresrc", f"fd={pw_fd}", f"path={node_id}", "do-timestamp=true", "keepalive-time=1000",
                 "!", "videoconvert",
                 "!", "videoscale",
-                "!", "video/x-raw,width=640,height=360",
-                "!", "videorate",
-                "!", "video/x-raw,framerate=7/1",
+                "!", "video/x-raw,format=I420,width=640,height=360",
                 "!", "jpegenc", "quality=58",
                 "!", "fdsink", "fd=1",
             ]
             self.gst_proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 pass_fds=(pw_fd,),
             )
             threading.Thread(target=self._read_jpeg_stream, daemon=True).start()
@@ -217,15 +215,16 @@ class NativeScreenCapturer:
         proc = self.gst_proc
         if not proc or not proc.stdout:
             return
+        last_update = 0.0
         while self.active and proc.poll() is None:
-            chunk = proc.stdout.read(16384)
+            chunk = proc.stdout.read(32768)
             if not chunk:
                 break
             buf.extend(chunk)
             while True:
                 start = buf.find(b"\xff\xd8")
                 if start == -1:
-                    if len(buf) > 65536:
+                    if len(buf) > 131072:
                         buf.clear()
                     break
                 end = buf.find(b"\xff\xd9", start + 2)
@@ -235,9 +234,19 @@ class NativeScreenCapturer:
                     break
                 jpg_bytes = bytes(buf[start : end + 2])
                 del buf[: end + 2]
-                b64 = base64.b64encode(jpg_bytes).decode("ascii")
-                with self.lock:
-                    self.latest_frame = f"data:image/jpeg;base64,{b64}"
+                now = time.time()
+                if now - last_update >= 0.12:
+                    last_update = now
+                    b64 = base64.b64encode(jpg_bytes).decode("ascii")
+                    with self.lock:
+                        self.latest_frame = f"data:image/jpeg;base64,{b64}"
+        if proc.stderr:
+            try:
+                err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                if err_txt and self.active:
+                    print(f"[ScreenCast GStreamer stderr]: {err_txt}")
+            except Exception:
+                pass
 
     def get_frame(self) -> str | None:
         if not self.active:
