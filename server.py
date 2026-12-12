@@ -78,6 +78,7 @@ class ChatServer:
         self.clients_by_name: dict[str, socket.socket] = {}
         self.clients_info: dict[str, dict] = {}  # {nickname: {"ip": str, "port": int, "joined_at": str}}
         self.file_transfers: dict[str, dict] = {}  # Quản lý truyền file lớn phân mảnh 64KB {transfer_id: data}
+        self._conv_members_cache: dict[int, tuple[float, list[str]]] = {}  # Cache thành viên hội thoại cho luồng audio/video real-time
         self.lock = threading.Lock()
 
         # Callbacks cho GUI (nếu có)
@@ -2742,13 +2743,30 @@ class ChatServer:
                             target_sockets.append(s)
                     elif conv_id and HAS_DJANGO:
                         try:
-                            c_obj = Conversation.objects.filter(id=int(conv_id)).first()
-                            if c_obj:
-                                for mem in c_obj.memberships.exclude(user__username=nickname).select_related('user').all():
-                                    with self.lock:
-                                        s = self.clients_by_name.get(mem.user.username)
-                                    if s:
-                                        target_sockets.append(s)
+                            cid_int = int(conv_id)
+                            now_ts = time.time()
+                            member_usernames = None
+                            if is_media_frame:
+                                cached = self._conv_members_cache.get(cid_int)
+                                if cached and (now_ts - cached[0] < 10.0):
+                                    member_usernames = cached[1]
+                            if member_usernames is None:
+                                c_obj = Conversation.objects.filter(id=cid_int).first()
+                                if c_obj:
+                                    member_usernames = [
+                                        mem.user.username
+                                        for mem in c_obj.memberships.select_related('user').all()
+                                    ]
+                                    self._conv_members_cache[cid_int] = (now_ts, member_usernames)
+                                else:
+                                    member_usernames = []
+                            for uname in member_usernames:
+                                if uname == nickname:
+                                    continue
+                                with self.lock:
+                                    s = self.clients_by_name.get(uname)
+                                if s:
+                                    target_sockets.append(s)
                         except Exception:
                             pass
 

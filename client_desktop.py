@@ -53,6 +53,8 @@ class NativeScreenCapturer:
         self.lock = threading.Lock()
         self.gst_proc: subprocess.Popen | None = None
         self.pw_fd: int | None = None
+        self._portal_session: str | None = None
+        self._portal_bus = None
 
     def start(self) -> tuple[bool, str]:
         self.stop()
@@ -173,6 +175,8 @@ class NativeScreenCapturer:
             if code != 0 or not res.get("streams"):
                 return False, "Người dùng đã hủy chia sẻ màn hình."
 
+            self._portal_session = session_handle
+            self._portal_bus = bus
             node_id = res["streams"][0][0]
             out_variant, fd_list = portal.call_with_unix_fd_list_sync(
                 "OpenPipeWireRemote",
@@ -197,7 +201,10 @@ class NativeScreenCapturer:
                 "!", "jpegenc", "quality=58",
                 "!", "fdsink", "fd=1",
             ]
-            print(f"[ScreenCast] Khởi chạy PipeWire GStreamer (node={node_id}, fd={pw_fd})...")
+            print(f"[ScreenCast] Khởi chạy PipeWire GStreamer (node={node_id}, fd={pw_fd})...", flush=True)
+            # QUAN TRỌNG: Bật self.active = True TRƯỚC khi khởi chạy luồng đọc JPEG, nếu không luồng sẽ thoát ngay lập tức!
+            self.mode = "portal"
+            self.active = True
             self.gst_proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -224,7 +231,7 @@ class NativeScreenCapturer:
             for line in proc.stderr:
                 txt = line.decode("utf-8", errors="ignore").strip()
                 if txt:
-                    print(f"[ScreenCast GStreamer]: {txt}")
+                    print(f"[ScreenCast GStreamer]: {txt}", flush=True)
         except Exception:
             pass
 
@@ -256,7 +263,7 @@ class NativeScreenCapturer:
                 del buf[: end + 2]
                 if not got_first:
                     got_first = True
-                    print(f"[ScreenCast] Đã thu được khung hình đầu tiên ({len(jpg_bytes)} bytes).")
+                    print(f"[ScreenCast] Đã thu được khung hình đầu tiên ({len(jpg_bytes)} bytes).", flush=True)
                 now = time.time()
                 if now - last_update >= 0.12:
                     last_update = now
@@ -302,6 +309,24 @@ class NativeScreenCapturer:
             except Exception:
                 pass
             self.pw_fd = None
+        if self._portal_session and self._portal_bus:
+            try:
+                from gi.repository import Gio
+                self._portal_bus.call_sync(
+                    "org.freedesktop.portal.Desktop",
+                    self._portal_session,
+                    "org.freedesktop.portal.Session",
+                    "Close",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+            except Exception:
+                pass
+        self._portal_session = None
+        self._portal_bus = None
 
 
 SCREEN_CAPTURER = NativeScreenCapturer()
@@ -1966,6 +1991,11 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         content = content.replace("\" %}", "")
         content = content.replace("{% csrf_token %}", "<input type='hidden' name='csrfmiddlewaretoken' value='tcp_client_token'>")
 
+        # Chống cache cũ trong PyWebView storage_path: tự động gắn tham số phiên bản động cho zalo.js và zalo.css
+        cache_ver = str(int(time.time()))
+        content = content.replace("?v=20261020_v7", f"?v={cache_ver}")
+        content = content.replace("/static/css/zalo.css\"", f"/static/css/zalo.css?v={cache_ver}\"")
+
         # Tiêm cổng WebSocket nội bộ & cấu hình máy chủ mặc định vào trang
         s_host = self.client_bridge.server_host if self.client_bridge else DEFAULT_SERVER_HOST
         s_port = self.client_bridge.server_port if self.client_bridge else DEFAULT_SERVER_PORT
@@ -1976,6 +2006,7 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         self.end_headers()
         self.wfile.write(body)
 
@@ -2028,7 +2059,11 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "public, max-age=3600")
+        norm_fp = file_path.replace("\\", "/")
+        if file_path.endswith((".js", ".css", ".html")) or "/avatars/" in norm_fp:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        else:
+            self.send_header("Cache-Control", "public, max-age=3600")
         self.end_headers()
         self.wfile.write(data)
 

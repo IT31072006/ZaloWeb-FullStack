@@ -4271,34 +4271,6 @@ function handleWebSocketMessage(data) {
       msg.content = data.content || "Tin nhắn đã được thu hồi";
       updateMessageRowRecalled(msg);
     }
-  } else if (type === 'USER_UPDATE' && data.user) {
-    const u = data.user;
-    const uname = u.username;
-    const cacheBustedAv = u.avatar_url ? `${u.avatar_url}${u.avatar_url.includes('?') ? '&' : '?'}t=${Date.now()}` : '';
-    if (uname) {
-      state.conversations.forEach(c => {
-        if (!c.is_group && c.other_username === uname) {
-          if (cacheBustedAv) c.avatar_url = cacheBustedAv;
-          if (u.display_name) c.title = u.display_name;
-        }
-      });
-      renderConversationsList();
-      if (state.currentConversation && !state.currentConversation.is_group && state.currentConversation.other_username === uname) {
-        if (cacheBustedAv) {
-          state.currentConversation.avatar_url = cacheBustedAv;
-          const hdrAv = document.getElementById('currentChatAvatar');
-          if (hdrAv) hdrAv.src = cacheBustedAv;
-          const infoAv = document.getElementById('infoPanelAvatar');
-          if (infoAv) infoAv.src = cacheBustedAv;
-          document.querySelectorAll('.message-row.other .msg-avatar').forEach(img => { img.src = cacheBustedAv; });
-        }
-        if (u.display_name) {
-          state.currentConversation.title = u.display_name;
-          const hdrTitle = document.getElementById('currentChatTitle');
-          if (hdrTitle) hdrTitle.innerText = u.display_name;
-        }
-      }
-    }
   } else if (type === 'message_pinned') {
     if (state.currentConversation && (!data.conversation_id || parseInt(state.currentConversation.id) === parseInt(data.conversation_id))) {
       state.currentConversation.pinned_message = data.pinned_message;
@@ -4363,29 +4335,40 @@ function handleWebSocketMessage(data) {
     showToast(data.message || (type === 'group_disbanded' ? "Nhóm chat đã được giải tán!" : "Bạn đã được xóa khỏi nhóm."));
   } else if (type === 'user_status') {
     console.log(`[Presence] Người dùng ${data.display_name} hiện đang ${data.status}`);
-  } else if (type === 'user_update') {
+  } else if (type === 'user_update' || type === 'USER_UPDATE') {
     const u = data.user;
     if (u) {
+      const cacheBustedAv = u.avatar_url ? `${u.avatar_url}${u.avatar_url.includes('?') ? '&' : '?'}t=${Date.now()}` : '';
       if (state.currentUser && state.currentUser.username === u.username) {
-        state.currentUser = { ...state.currentUser, ...u };
+        state.currentUser = { ...state.currentUser, ...u, avatar_url: cacheBustedAv || state.currentUser.avatar_url };
         updateUserUI();
       }
-      const c = state.conversations.find(conv => conv.other_username === u.username);
-      if (c) {
-        c.title = u.display_name || c.title;
-        c.avatar_url = u.avatar_url || c.avatar_url;
-        renderConversationsList();
-      }
-      if (state.currentConversation && state.currentConversation.other_username === u.username) {
-        const chatTitle = document.getElementById('currentChatTitle');
-        if (chatTitle && u.display_name) chatTitle.innerText = u.display_name;
-        const chatAv = document.getElementById('currentChatAvatar');
-        if (chatAv && u.avatar_url) chatAv.src = u.avatar_url;
+      state.conversations.forEach(c => {
+        if (!c.is_group && c.other_username === u.username) {
+          if (u.display_name) c.title = u.display_name;
+          if (cacheBustedAv) c.avatar_url = cacheBustedAv;
+        }
+      });
+      renderConversationsList();
+      if (state.currentConversation && !state.currentConversation.is_group && state.currentConversation.other_username === u.username) {
+        if (u.display_name) {
+          state.currentConversation.title = u.display_name;
+          const chatTitle = document.getElementById('currentChatTitle');
+          if (chatTitle) chatTitle.innerText = u.display_name;
+        }
+        if (cacheBustedAv) {
+          state.currentConversation.avatar_url = cacheBustedAv;
+          const chatAv = document.getElementById('currentChatAvatar');
+          if (chatAv) chatAv.src = cacheBustedAv;
+          const infoAv = document.getElementById('infoPanelAvatar');
+          if (infoAv) infoAv.src = cacheBustedAv;
+          document.querySelectorAll('.message-row.other .msg-avatar').forEach(img => { img.src = cacheBustedAv; });
+        }
       }
       const contact = state.contacts.find(ct => ct.username === u.username);
       if (contact) {
         contact.display_name = u.display_name || contact.display_name;
-        contact.avatar_url = u.avatar_url || contact.avatar_url;
+        contact.avatar_url = cacheBustedAv || contact.avatar_url;
         contact.phone = u.phone || contact.phone;
         renderContactsList();
       }
@@ -5459,7 +5442,7 @@ async function toggleCallCam() {
 
   // 1. Nếu mở lại camera mà localStream chưa có video track vật lý (hoặc đã bị giải phóng):
   if (!state.isCamOff) {
-    let videoTrack = state.localStream ? state.localStream.getVideoTracks()[0] : null;
+    let videoTrack = state.localStream ? state.localStream.getVideoTracks().find(t => t.readyState !== 'ended') : null;
 
     if (!videoTrack) {
       try {

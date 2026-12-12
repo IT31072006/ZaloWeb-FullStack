@@ -11,6 +11,20 @@ chúng ta sử dụng cơ chế Length-Prefixed Framing:
 import json
 import socket
 import struct
+import threading
+import weakref
+
+_SOCK_LOCKS_GUARD = threading.Lock()
+_SOCK_LOCKS: "weakref.WeakKeyDictionary[socket.socket, threading.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_sock_lock(sock: socket.socket) -> threading.Lock:
+    with _SOCK_LOCKS_GUARD:
+        lk = _SOCK_LOCKS.get(sock)
+        if lk is None:
+            lk = threading.Lock()
+            _SOCK_LOCKS[sock] = lk
+        return lk
 
 HEADER_FORMAT = "!I"  # 4 bytes unsigned int (Big-endian / Network byte order)
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
@@ -158,13 +172,14 @@ def decrypt_payload(b64_cipher: str, key_phrase: str = "zalo_e2ee_ltm_secret_key
 
 
 def send_packet(sock: socket.socket, data: dict) -> bool:
-    """Đóng gói dữ liệu dạng dictionary thành JSON và gửi qua socket kèm header độ dài."""
+    """Đóng gói dữ liệu dạng dictionary thành JSON và gửi qua socket kèm header độ dài (thread-safe theo từng socket)."""
     try:
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
         header = struct.pack(HEADER_FORMAT, len(payload))
-        sock.sendall(header + payload)
+        with _get_sock_lock(sock):
+            sock.sendall(header + payload)
         return True
-    except (socket.error, BrokenPipeError, ConnectionResetError):
+    except (socket.error, BrokenPipeError, ConnectionResetError, OSError):
         return False
 
 
