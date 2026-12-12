@@ -93,6 +93,8 @@ MSG_TYPE_PONG = "PONG"                      # Server phản hồi nhịp tim kè
 MSG_TYPE_FILE_START = "FILE_START"          # Khởi động truyền file lớn phân mảnh
 MSG_TYPE_FILE_CHUNK = "FILE_CHUNK"          # Gói tin mảnh file (chunk)
 MSG_TYPE_FILE_COMPLETE = "FILE_COMPLETE"    # Báo hoàn tất & đối soát mã băm SHA-256
+MSG_TYPE_GET_MEDIA = "GET_MEDIA"            # Client yêu cầu tải ảnh đại diện / tệp media từ Server qua TCP
+MSG_TYPE_GET_MEDIA_ACK = "GET_MEDIA_ACK"    # Server trả về dữ liệu media Base64 qua TCP
 
 # Kích thước phân mảnh chuẩn mạng: 64 KB
 CHUNK_SIZE = 64 * 1024

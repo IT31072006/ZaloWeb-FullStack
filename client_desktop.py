@@ -19,6 +19,7 @@ import email
 import hashlib
 import html
 import http.server
+import io
 import json
 import os
 import shutil
@@ -30,6 +31,10 @@ import time
 import urllib.parse
 import uuid
 
+# Gỡ biến môi trường SNAP (nếu chạy từ terminal IDE Snap) để WebKit2GTK & XDG Portal hoạt động bình thường
+for _snap_k in [k for k in list(os.environ.keys()) if k.startswith("SNAP")]:
+    os.environ.pop(_snap_k, None)
+
 from websockets.sync.server import serve as ws_serve
 
 import protocol
@@ -37,6 +42,233 @@ import protocol
 DEFAULT_SERVER_HOST = "127.0.0.1"
 DEFAULT_SERVER_PORT = 5555
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+class NativeScreenCapturer:
+    """Chụp màn hình Desktop thuần Python cho chức năng Chia sẻ màn hình (Windows/X11 dùng PIL, Ubuntu Wayland dùng XDG Portal + PipeWire)."""
+    def __init__(self):
+        self.active = False
+        self.mode = None  # 'pil' or 'portal'
+        self.latest_frame: str | None = None
+        self.lock = threading.Lock()
+        self.gst_proc: subprocess.Popen | None = None
+        self.pw_fd: int | None = None
+
+    def start(self) -> tuple[bool, str]:
+        self.stop()
+        # 1. Thử PIL.ImageGrab (chạy cực nhanh trên Windows, macOS và Linux X11)
+        try:
+            from PIL import ImageGrab
+            im = ImageGrab.grab()
+            if im and im.size[0] > 0:
+                self.mode = "pil"
+                self.active = True
+                return True, "PIL"
+        except Exception:
+            pass
+
+        # 2. Trên Ubuntu Wayland: dùng XDG Desktop Portal ScreenCast + GStreamer pipewiresrc
+        if sys.platform.startswith("linux") and shutil.which("gst-launch-1.0"):
+            ok, msg = self._start_wayland_portal()
+            if ok:
+                self.mode = "portal"
+                self.active = True
+                return True, "Wayland Portal"
+            return False, msg
+
+        return False, "Hệ điều hành chưa hỗ trợ chụp màn hình tự động."
+
+    def _start_wayland_portal(self) -> tuple[bool, str]:
+        try:
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
+
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            sender = bus.get_unique_name().lstrip(":").replace(".", "_")
+            portal = Gio.DBusProxy.new_sync(
+                bus, Gio.DBusProxyFlags.NONE, None,
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.ScreenCast", None
+            )
+
+            def call_portal_req(method_name, variant_args, token):
+                req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+                result_box = {}
+                done_evt = threading.Event()
+                loop = GLib.MainLoop()
+
+                def on_resp(_conn, _sender, _path, _iface, _sig, params):
+                    code, results = params.unpack()
+                    result_box["code"] = code
+                    result_box["results"] = results
+                    done_evt.set()
+                    loop.quit()
+
+                sub_id = bus.signal_subscribe(
+                    "org.freedesktop.portal.Desktop",
+                    "org.freedesktop.portal.Request",
+                    "Response",
+                    req_path,
+                    None,
+                    Gio.DBusSignalFlags.NO_MATCH_RULE,
+                    on_resp,
+                )
+                timeout_id = GLib.timeout_add_seconds(30, lambda: (loop.quit(), False)[-1])
+                try:
+                    portal.call_sync(method_name, variant_args, Gio.DBusCallFlags.NONE, 10000, None)
+                    if not done_evt.is_set():
+                        loop.run()
+                finally:
+                    GLib.source_remove(timeout_id)
+                    bus.signal_unsubscribe(sub_id)
+                return result_box.get("code", 1), result_box.get("results", {})
+
+            uid_hex = uuid.uuid4().hex[:8]
+            t1 = f"vku_c_{uid_hex}"
+            code, res = call_portal_req(
+                "CreateSession",
+                GLib.Variant("(a{sv})", ({
+                    "handle_token": GLib.Variant("s", t1),
+                    "session_handle_token": GLib.Variant("s", f"vku_s_{uid_hex}"),
+                },)),
+                t1,
+            )
+            if code != 0 or "session_handle" not in res:
+                return False, "Không thể tạo phiên XDG ScreenCast."
+            session_handle = res["session_handle"]
+
+            t2 = f"vku_sel_{uid_hex}"
+            code, _ = call_portal_req(
+                "SelectSources",
+                GLib.Variant("(oa{sv})", (session_handle, {
+                    "handle_token": GLib.Variant("s", t2),
+                    "types": GLib.Variant("u", 3),  # 1=Monitor | 2=Window
+                    "multiple": GLib.Variant("b", False),
+                    "cursor_mode": GLib.Variant("u", 2),
+                })),
+                t2,
+            )
+            if code != 0:
+                return False, "Đã hủy chọn nguồn chia sẻ màn hình."
+
+            t3 = f"vku_st_{uid_hex}"
+            code, res = call_portal_req(
+                "Start",
+                GLib.Variant("(osa{sv})", (session_handle, "", {
+                    "handle_token": GLib.Variant("s", t3),
+                })),
+                t3,
+            )
+            if code != 0 or not res.get("streams"):
+                return False, "Người dùng đã hủy chia sẻ màn hình."
+
+            node_id = res["streams"][0][0]
+            out_variant, fd_list = portal.call_with_unix_fd_list_sync(
+                "OpenPipeWireRemote",
+                GLib.Variant("(oa{sv})", (session_handle, {})),
+                Gio.DBusCallFlags.NONE,
+                10000,
+                None,
+                None,
+            )
+            fd_idx = out_variant.unpack()[0]
+            pw_fd = fd_list.get(fd_idx)
+            os.set_inheritable(pw_fd, True)
+            self.pw_fd = pw_fd
+
+            cmd = [
+                "gst-launch-1.0", "-q",
+                "pipewiresrc", f"fd={pw_fd}", f"path={node_id}", "do-timestamp=true",
+                "!", "videoconvert",
+                "!", "videoscale",
+                "!", "video/x-raw,width=640,height=360",
+                "!", "videorate",
+                "!", "video/x-raw,framerate=7/1",
+                "!", "jpegenc", "quality=58",
+                "!", "fdsink", "fd=1",
+            ]
+            self.gst_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(pw_fd,),
+            )
+            threading.Thread(target=self._read_jpeg_stream, daemon=True).start()
+            return True, "OK"
+        except Exception as e:
+            return False, f"Lỗi Wayland ScreenCast: {e}"
+
+    def _read_jpeg_stream(self):
+        """Đọc liên tục các khung JPEG (FF D8 ... FF D9) từ stdout của gst-launch-1.0."""
+        buf = bytearray()
+        proc = self.gst_proc
+        if not proc or not proc.stdout:
+            return
+        while self.active and proc.poll() is None:
+            chunk = proc.stdout.read(16384)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                start = buf.find(b"\xff\xd8")
+                if start == -1:
+                    if len(buf) > 65536:
+                        buf.clear()
+                    break
+                end = buf.find(b"\xff\xd9", start + 2)
+                if end == -1:
+                    if start > 0:
+                        del buf[:start]
+                    break
+                jpg_bytes = bytes(buf[start : end + 2])
+                del buf[: end + 2]
+                b64 = base64.b64encode(jpg_bytes).decode("ascii")
+                with self.lock:
+                    self.latest_frame = f"data:image/jpeg;base64,{b64}"
+
+    def get_frame(self) -> str | None:
+        if not self.active:
+            return None
+        if self.mode == "pil":
+            try:
+                from PIL import Image, ImageGrab
+                im = ImageGrab.grab().convert("RGB")
+                im.thumbnail((640, 360), Image.Resampling.BILINEAR)
+                bio = io.BytesIO()
+                im.save(bio, format="JPEG", quality=58)
+                b64 = base64.b64encode(bio.getvalue()).decode("ascii")
+                return f"data:image/jpeg;base64,{b64}"
+            except Exception:
+                return None
+        with self.lock:
+            return self.latest_frame
+
+    def stop(self):
+        self.active = False
+        self.mode = None
+        with self.lock:
+            self.latest_frame = None
+        if self.gst_proc:
+            try:
+                self.gst_proc.terminate()
+                self.gst_proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    self.gst_proc.kill()
+                except Exception:
+                    pass
+            self.gst_proc = None
+        if self.pw_fd is not None:
+            try:
+                os.close(self.pw_fd)
+            except Exception:
+                pass
+            self.pw_fd = None
+
+
+SCREEN_CAPTURER = NativeScreenCapturer()
 
 
 def is_port_open(host="127.0.0.1", port=5555, timeout=1.0):
@@ -83,6 +315,9 @@ class ZaloTCPClient:
         # Chờ phản hồi đồng bộ từ Server cho Request-Response
         self.pending_responses = {}  # {type: threading.Event()}
         self.response_payloads = {}
+        self.pending_media = {}      # {rel_path: threading.Event()}
+        self.media_payloads = {}
+        self.media_lock = threading.Lock()
 
         # Danh sách WebSocket clients cục bộ (giao diện UI trên máy này)
         self.local_ws_clients = set()
@@ -168,6 +403,55 @@ class ZaloTCPClient:
         if finished:
             return self.response_payloads.pop(expect_type, None)
         return None
+
+    def fetch_media_from_server(self, rel_path: str, timeout=4.0) -> bool:
+        """Tải tệp media/avatar từ Server qua TCP Socket nếu máy client chưa có file cục bộ."""
+        clean_rel = (rel_path or "").strip().lstrip("/")
+        if clean_rel.startswith("media/"):
+            clean_rel = clean_rel[len("media/"):]
+        if not clean_rel or ".." in clean_rel or not self.is_connected:
+            return False
+
+        abs_target = os.path.join(BASE_DIR, "media", clean_rel)
+        if os.path.isfile(abs_target):
+            return True
+
+        with self.media_lock:
+            evt = self.pending_media.get(clean_rel)
+            is_owner = False
+            if evt is None:
+                evt = threading.Event()
+                self.pending_media[clean_rel] = evt
+                is_owner = True
+
+        if is_owner:
+            ok = self.send_tcp_packet({
+                "type": protocol.MSG_TYPE_GET_MEDIA,
+                "path": clean_rel,
+            })
+            if not ok:
+                with self.media_lock:
+                    self.pending_media.pop(clean_rel, None)
+                evt.set()
+                return False
+
+        finished = evt.wait(timeout=timeout)
+        with self.media_lock:
+            if is_owner:
+                self.pending_media.pop(clean_rel, None)
+            payload = self.media_payloads.pop(clean_rel, None) if is_owner else None
+
+        if os.path.isfile(abs_target):
+            return True
+        if finished and payload and payload.get("status") == "OK" and payload.get("data"):
+            try:
+                os.makedirs(os.path.dirname(abs_target), exist_ok=True)
+                with open(abs_target, "wb") as f_out:
+                    f_out.write(base64.b64decode(payload["data"]))
+                return True
+            except Exception:
+                return False
+        return False
 
     def _heartbeat_loop(self):
         """Luồng phát nhịp tim (Keep-Alive Ping/Pong) định kỳ 4.5s sau khi đã đăng nhập."""
@@ -521,6 +805,46 @@ class ZaloTCPClient:
                 elif p_type in ("webrtc_signal", protocol.MSG_TYPE_CALL_SIGNAL):
                     self._broadcast_to_ui(packet)
 
+                # 8.9 Phản hồi tải ảnh đại diện / tệp media qua TCP (GET_MEDIA_ACK)
+                elif p_type == protocol.MSG_TYPE_GET_MEDIA_ACK:
+                    m_path = packet.get("path", "")
+                    if m_path:
+                        if packet.get("status") == "OK" and packet.get("data"):
+                            try:
+                                abs_target = os.path.join(BASE_DIR, "media", m_path)
+                                os.makedirs(os.path.dirname(abs_target), exist_ok=True)
+                                with open(abs_target, "wb") as f_out:
+                                    f_out.write(base64.b64decode(packet["data"]))
+                            except Exception:
+                                pass
+                        with self.media_lock:
+                            self.media_payloads[m_path] = packet
+                            m_evt = self.pending_media.get(m_path)
+                        if m_evt:
+                            m_evt.set()
+
+                # 8.10 Thông báo người dùng khác vừa đổi ảnh đại diện / tên hiển thị (USER_UPDATE)
+                elif p_type == "USER_UPDATE":
+                    u_info = packet.get("user") or {}
+                    u_name = u_info.get("username")
+                    new_av = u_info.get("avatar_url")
+                    new_disp = u_info.get("display_name")
+                    if u_name:
+                        for c in self.conversations:
+                            if not c.get("is_group") and c.get("other_username") == u_name:
+                                if new_av:
+                                    c["avatar_url"] = new_av
+                                if new_disp:
+                                    c["title"] = new_disp
+                                    c["name"] = new_disp
+                        for ct in self.contacts:
+                            if ct.get("username") == u_name:
+                                if new_av:
+                                    ct["avatar_url"] = new_av
+                                if new_disp:
+                                    ct["display_name"] = new_disp
+                        self._broadcast_to_ui(packet)
+
                 # 9. Gói tin danh sách người dùng online
                 elif p_type == protocol.MSG_TYPE_USER_LIST:
                     online_users = packet.get("users", [])
@@ -589,10 +913,12 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.serve_static_file(file_path)
             return
 
-        # 4. Phục vụ tệp tải lên (Media Uploads / Avatars / Files)
+        # 4. Phục vụ tệp tải lên (Media Uploads / Avatars / Files) — tự tải từ Server qua TCP nếu chưa có cục bộ
         elif path.startswith("/media/"):
-            rel_path = path[len("/media/"):]
+            rel_path = urllib.parse.unquote(path[len("/media/"):]).lstrip("/")
             file_path = os.path.join(BASE_DIR, "media", rel_path)
+            if not os.path.isfile(file_path) and self.client_bridge:
+                self.client_bridge.fetch_media_from_server(rel_path)
             self.serve_static_file(file_path)
             return
 
@@ -816,6 +1142,12 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_TASK_OP_ACK, timeout=5.0)
             tasks = ack.get("tasks", []) if ack else []
             self.send_json(tasks)
+            return
+
+        # 12. API Lấy khung hình Chia sẻ màn hình Desktop thuần Python
+        elif path == "/api/screen/frame/":
+            frame = SCREEN_CAPTURER.get_frame()
+            self.send_json({"active": SCREEN_CAPTURER.active, "frame": frame})
             return
 
         # Fallback file không tìm thấy
@@ -1514,6 +1846,20 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
                 **body
             }
             self.client_bridge.send_tcp_packet(pkt)
+            self.send_json({"status": "OK"})
+            return
+
+        # 22. API Bật / Tắt Chia sẻ màn hình Desktop thuần Python (Fallback cho WebKit2GTK / Wayland / Windows)
+        elif path == "/api/screen/start/":
+            ok, msg = SCREEN_CAPTURER.start()
+            if ok:
+                self.send_json({"status": "OK", "mode": msg})
+            else:
+                self.send_json({"error": msg}, status=400)
+            return
+
+        elif path == "/api/screen/stop/":
+            SCREEN_CAPTURER.stop()
             self.send_json({"status": "OK"})
             return
 

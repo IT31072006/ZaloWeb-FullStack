@@ -1872,6 +1872,37 @@ class ChatServer:
                         "user": user_info,
                     }, exclude_sock=client_sock)
 
+                # D.14 TẢI ẢNH ĐẠI DIỆN / TỆP MEDIA TỪ SERVER QUA SOCKET TCP (CHO MÁY CLIENT KHÁC)
+                elif p_type == protocol.MSG_TYPE_GET_MEDIA:
+                    rel_path = (packet.get("path") or "").strip().lstrip("/")
+                    if rel_path.startswith("media/"):
+                        rel_path = rel_path[len("media/"):]
+                    media_root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "media"))
+                    target_path = os.path.abspath(os.path.join(media_root, rel_path))
+                    if target_path.startswith(media_root + os.sep) and os.path.isfile(target_path):
+                        try:
+                            with open(target_path, "rb") as mf:
+                                b64_bytes = base64.b64encode(mf.read()).decode("utf-8")
+                            protocol.send_packet(client_sock, {
+                                "type": protocol.MSG_TYPE_GET_MEDIA_ACK,
+                                "status": "OK",
+                                "path": rel_path,
+                                "data": b64_bytes,
+                            })
+                        except Exception as ex:
+                            protocol.send_packet(client_sock, {
+                                "type": protocol.MSG_TYPE_GET_MEDIA_ACK,
+                                "status": "ERROR",
+                                "path": rel_path,
+                                "message": str(ex),
+                            })
+                    else:
+                        protocol.send_packet(client_sock, {
+                            "type": protocol.MSG_TYPE_GET_MEDIA_ACK,
+                            "status": "NOT_FOUND",
+                            "path": rel_path,
+                        })
+
                 # ==============================================================================
                 # NHÓM 1: QUẢN LÝ NHÓM CHAT (GROUP MANAGEMENT QUA TCP SOCKET)
                 # ==============================================================================
