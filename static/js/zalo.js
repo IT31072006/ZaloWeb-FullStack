@@ -4807,6 +4807,7 @@ function startSocketVideoRelayLoop() {
     if (!state.callRelayActive) return;
     if (!state.isScreenSharing && state.isCamOff) return;
     if (!state.chatSocket || state.chatSocket.readyState !== WebSocket.OPEN) return;
+    if (state.nativeScreenInterval) return; // Đang chia sẻ màn hình qua Native Python -> không gửi đè khung webcam
     const activeConvId = getActiveCallConvId();
     const localVideo = document.getElementById('localVideo');
     if (!activeConvId || !localVideo || localVideo.readyState < 2) return;
@@ -5703,9 +5704,12 @@ async function toggleScreenShare() {
     }
     showToast("Đã dừng chia sẻ màn hình.");
   } else {
-    // Start screen sharing: Thử getDisplayMedia trước (bỏ cursor: 'always' để tương thích WebKit2GTK)
+    // Start screen sharing:
+    // Trên Linux PyWebView (không có RTCPeerConnection), WebKit2GTK hay chặn getDisplayMedia -> đi thẳng Native Python Portal luôn.
+    // Trên Windows/Chrome/Edge (có RTCPeerConnection), thử getDisplayMedia trước, nếu bị chặn thì fallback sang Native Python (PIL).
     let startedWithBrowser = false;
-    if (navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
+    const isLinuxPyWebView = (typeof RTCPeerConnection === 'undefined');
+    if (!isLinuxPyWebView && navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
       try {
         const screenStream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
@@ -5737,10 +5741,6 @@ async function toggleScreenShare() {
         startedWithBrowser = true;
       } catch (err) {
         console.warn("getDisplayMedia không khả dụng, chuyển sang chia sẻ màn hình Native Python:", err);
-        if (err && err.name === 'NotAllowedError') {
-          showToast("Bạn đã hủy chọn màn hình chia sẻ.");
-          return;
-        }
       }
     }
 
@@ -5802,8 +5802,10 @@ async function toggleScreenShare() {
     state.isScreenSharing = true;
     if (btn) btn.classList.add('screen-share-active');
 
-    // Nếu đang dùng getDisplayMedia + Socket Relay -> bật vòng lặp gửi khung từ localVideo
-    if (startedWithBrowser && (state.callRelayActive || !state.peerConnection)) {
+    // Nếu đang dùng getDisplayMedia mà không có kết nối WebRTC trực tiếp (hoặc đang chạy Socket Relay) -> bật vòng lặp gửi khung từ localVideo
+    const pcConnected = state.peerConnection &&
+      (state.peerConnection.iceConnectionState === 'connected' || state.peerConnection.iceConnectionState === 'completed');
+    if (startedWithBrowser && (state.callRelayActive || !pcConnected)) {
       if (!state.callRelayActive) {
         startSocketCallMediaRelay(true);
       } else {

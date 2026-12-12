@@ -79,10 +79,15 @@ class NativeScreenCapturer:
         return False, "Hệ điều hành chưa hỗ trợ chụp màn hình tự động."
 
     def _start_wayland_portal(self) -> tuple[bool, str]:
+        ctx = None
         try:
             import gi
             gi.require_version("Gio", "2.0")
             from gi.repository import Gio, GLib
+
+            # Dùng GLib.MainContext riêng cho luồng nền để KHÔNG xung đột với Gtk.main() của PyWebView
+            ctx = GLib.MainContext.new()
+            ctx.push_thread_default()
 
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             sender = bus.get_unique_name().lstrip(":").replace(".", "_")
@@ -96,14 +101,12 @@ class NativeScreenCapturer:
             def call_portal_req(method_name, variant_args, token):
                 req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
                 result_box = {}
-                done_evt = threading.Event()
-                loop = GLib.MainLoop()
+                loop = GLib.MainLoop.new(ctx, False)
 
                 def on_resp(_conn, _sender, _path, _iface, _sig, params):
                     code, results = params.unpack()
                     result_box["code"] = code
                     result_box["results"] = results
-                    done_evt.set()
                     loop.quit()
 
                 sub_id = bus.signal_subscribe(
@@ -112,16 +115,18 @@ class NativeScreenCapturer:
                     "Response",
                     req_path,
                     None,
-                    Gio.DBusSignalFlags.NO_MATCH_RULE,
+                    Gio.DBusSignalFlags.NONE,
                     on_resp,
                 )
-                timeout_id = GLib.timeout_add_seconds(30, lambda: (loop.quit(), False)[-1])
+                timeout_src = GLib.timeout_source_new_seconds(45)
+                timeout_src.set_callback(lambda *_: (loop.quit(), False)[-1])
+                timeout_src.attach(ctx)
                 try:
                     portal.call_sync(method_name, variant_args, Gio.DBusCallFlags.NONE, 10000, None)
-                    if not done_evt.is_set():
+                    if "code" not in result_box:
                         loop.run()
                 finally:
-                    GLib.source_remove(timeout_id)
+                    timeout_src.destroy()
                     bus.signal_unsubscribe(sub_id)
                 return result_box.get("code", 1), result_box.get("results", {})
 
@@ -199,6 +204,12 @@ class NativeScreenCapturer:
             return True, "OK"
         except Exception as e:
             return False, f"Lỗi Wayland ScreenCast: {e}"
+        finally:
+            if ctx is not None:
+                try:
+                    ctx.pop_thread_default()
+                except Exception:
+                    pass
 
     def _read_jpeg_stream(self):
         """Đọc liên tục các khung JPEG (FF D8 ... FF D9) từ stdout của gst-launch-1.0."""
