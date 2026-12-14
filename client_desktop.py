@@ -932,7 +932,7 @@ class ZaloTCPClient:
                         "attachment_name": packet.get("file_name", ""),
                         "attachment_size": packet.get("file_size_str", ""),
                         "formatted_time": packet.get("timestamp", ""),
-                        "created_at": datetime.datetime.now().isoformat(),
+                        "created_at": packet.get("created_at") or datetime.datetime.now().isoformat(),
                         "is_recalled": False,
                         "reactions": [],
                         "latitude": packet.get("latitude"),
@@ -1236,16 +1236,36 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             parts = [p for p in path.split("/") if p]
             conv_id = int(parts[2]) if (len(parts) >= 3 and parts[2].isdigit()) else None
             q_str = query.get("q", [""])[0].strip().lower()
+            if not q_str or not conv_id:
+                self.send_json([])
+                return
             all_msgs = self.client_bridge.messages_cache.get(conv_id, [])
             if not all_msgs and conv_id:
                 pkt = {"type": protocol.MSG_TYPE_LOAD_HISTORY, "conversation_id": conv_id}
                 ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_HISTORY_ACK, timeout=4.0)
                 all_msgs = ack.get("messages", []) if ack else []
             matched = []
+            seen_ids = set()
             for m in all_msgs:
-                c_txt = (m.get("content") or "").lower()
+                if m.get("is_recalled"):
+                    continue
+                m_id = m.get("id")
+                if m_id is not None and m_id in seen_ids:
+                    continue
+                raw_c = m.get("content") or ""
+                if raw_c.startswith("[ENC:AES-256-GCM]"):
+                    try:
+                        raw_c = protocol.decrypt_payload(raw_c[len("[ENC:AES-256-GCM]"):])
+                        m["content"] = raw_c
+                        m["is_encrypted"] = True
+                    except Exception:
+                        pass
+                c_txt = raw_c.lower()
                 att_txt = (m.get("attachment_name") or "").lower()
-                if q_str in c_txt or q_str in att_txt:
+                loc_txt = (m.get("location_address") or "").lower()
+                if q_str in c_txt or q_str in att_txt or q_str in loc_txt:
+                    if m_id is not None:
+                        seen_ids.add(m_id)
                     matched.append(m)
             self.send_json(matched)
             return
@@ -1345,10 +1365,12 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         # 8.2 API Tìm kiếm người dùng tổng quát
         elif path == "/api/users/search/":
             q_val = query.get("q", [""])[0].strip()
+            scope_val = query.get("scope", [""])[0].strip()
             pkt = {
                 "type": protocol.MSG_TYPE_SEARCH_USER,
                 "query": q_val,
                 "phone": q_val,
+                "scope": scope_val,
             }
             ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_SEARCH_USER_ACK, timeout=5.0)
             if ack and ack.get("users"):

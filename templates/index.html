@@ -189,6 +189,10 @@
           <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
           <input type="text" id="inChatSearchInput" placeholder="Tìm kiếm tin nhắn trong hội thoại này...">
           <span class="search-result-count" id="searchResultCount"></span>
+          <div class="search-nav-controls" id="searchNavControls" style="display:none;">
+            <button type="button" class="search-nav-btn" id="btnSearchPrev" title="Kết quả trước (Shift+Enter)">▲</button>
+            <button type="button" class="search-nav-btn" id="btnSearchNext" title="Kết quả tiếp theo (Enter)">▼</button>
+          </div>
         </div>
         <button class="search-close-btn" id="btnCloseSearch" title="Đóng tìm kiếm">&times;</button>
       </div>
@@ -723,19 +727,26 @@
 
   <!-- 4. CREATE GROUP MODAL -->
   <div class="modal-overlay" id="createGroupModal">
-    <div class="zalo-modal-card" style="max-width: 480px;">
+    <div class="zalo-modal-card create-group-modal-card">
       <div class="modal-header">
         <h3>Tạo nhóm chat mới</h3>
         <button class="modal-close-btn" onclick="closeModal('createGroupModal')">&times;</button>
       </div>
       <div class="modal-body">
-        <div class="form-group-item" style="margin-bottom: 12px;">
-          <label>Tên nhóm</label>
+        <div class="form-group-item" style="margin-bottom: 14px;">
+          <label for="newGroupNameInput">Tên nhóm</label>
           <input type="text" id="newGroupNameInput" placeholder="Ví dụ: Nhóm Lập trình Mạng 2026">
         </div>
         <div class="form-group-item">
-          <label>Chọn thành viên thêm vào nhóm:</label>
-          <div id="groupMembersList" style="max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin-top: 6px;">
+          <div class="group-members-header-row">
+            <label for="groupMemberSearchInput">Chọn thành viên từ bạn bè &amp; người đã nhắn tin:</label>
+            <span class="group-selected-count" id="groupSelectedCount">Đã chọn 0</span>
+          </div>
+          <div class="group-member-search-wrapper">
+            <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+            <input type="text" id="groupMemberSearchInput" placeholder="Tìm tên, số điện thoại hoặc @tài_khoản...">
+          </div>
+          <div id="groupMembersList" class="group-members-list">
             <!-- Rendered by JS -->
           </div>
         </div>

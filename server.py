@@ -42,6 +42,24 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 5555
 
 
+CLONE_USER_PATTERNS = (
+    re.compile(r'^sim_user_\d+', re.IGNORECASE),
+    re.compile(r'^user_\d+(_[a-z0-9]+)?$', re.IGNORECASE),
+    re.compile(r'^test(user|reg)[a-z0-9_]*$', re.IGNORECASE),
+    re.compile(r'^socket_user_[a-z0-9]+$', re.IGNORECASE),
+    re.compile(r'^desktop_user_[a-z0-9_]+$', re.IGNORECASE),
+    re.compile(r'^vku_[0-9a-f]{6,}$', re.IGNORECASE),
+)
+
+
+def is_clone_or_test_user(username: str) -> bool:
+    """Nhận diện các tài khoản test/giả lập tự động để không làm rác danh sách gợi ý."""
+    if not username:
+        return False
+    u = username.strip()
+    return any(p.match(u) for p in CLONE_USER_PATTERNS)
+
+
 def serialize_reactions_for_message(m_obj, current_username=None):
     """Trích xuất và nhóm các biểu cảm cảm xúc (Reactions) của tin nhắn từ CSDL."""
     if not hasattr(m_obj, 'reactions'):
@@ -617,7 +635,11 @@ class ChatServer:
                             qs = Message.objects.filter(conversation_id=conv_id)
                             if u_curr:
                                 qs = qs.exclude(deleted_by=u_curr)
-                            msgs = qs.select_related('sender__profile').prefetch_related('reactions__user__profile').order_by('created_at')[:100]
+                            msgs = list(reversed(
+                                qs.select_related('sender__profile')
+                                .prefetch_related('reactions__user__profile')
+                                .order_by('-created_at')[:100]
+                            ))
                             for m in msgs:
                                 s_user = m.sender.username if m.sender else "Hệ thống"
                                 s_disp = s_user
@@ -1351,6 +1373,7 @@ class ChatServer:
                 # D.8 TÌM KIẾM NGƯỜI DÙNG BẰNG SỐ ĐIỆN THOẠI HOẶC TÀI KHOẢN QUA TCP SOCKET
                 elif p_type == protocol.MSG_TYPE_SEARCH_USER:
                     phone_raw = packet.get("phone", "").strip() or packet.get("query", "").strip()
+                    scope = (packet.get("scope") or "").strip().lower()
                     u_curr = User.objects.filter(username=nickname).first() if HAS_DJANGO else None
                     if not u_curr:
                         protocol.send_packet(client_sock, {
@@ -1360,33 +1383,110 @@ class ChatServer:
                         })
                         continue
 
-                    # Nếu query rỗng (mở modal tìm kiếm / danh bạ), gợi ý danh sách người dùng khác trong hệ thống
+                    # Lấy tập người đã nhắn tin 1-1 (mới nhất trước), bạn bè và thành viên cùng nhóm
+                    friend_ids = set(Friendship.get_friend_ids(u_curr))
+                    direct_partner_order = {}  # {user_id: (rank, conv_id)}
+                    direct_convs = (
+                        Conversation.objects.filter(is_group=False, memberships__user=u_curr)
+                        .exclude(name="Cloud của tôi")
+                        .prefetch_related('memberships__user__profile')
+                        .order_by('-updated_at')
+                    )
+                    rank_idx = 0
+                    for dc in direct_convs:
+                        for mem in dc.memberships.all():
+                            if mem.user_id != u_curr.id and mem.user_id not in direct_partner_order:
+                                direct_partner_order[mem.user_id] = (rank_idx, dc.id)
+                                rank_idx += 1
+
+                    group_peer_ids = set()
+                    group_convs = Conversation.objects.filter(is_group=True, memberships__user=u_curr).prefetch_related('memberships')
+                    for gc in group_convs:
+                        for mem in gc.memberships.all():
+                            if mem.user_id != u_curr.id:
+                                group_peer_ids.add(mem.user_id)
+
+                    def serialize_candidate_user(tu):
+                        tp = getattr(tu, 'profile', None)
+                        with self.lock:
+                            is_online = tu.username in self.clients_by_name
+                        is_friend = tu.id in friend_ids
+                        has_sent_req = FriendRequest.objects.filter(sender=u_curr, receiver=tu, status='pending').exists()
+                        incoming_req = FriendRequest.objects.filter(sender=tu, receiver=u_curr, status='pending').first()
+                        dm_info = direct_partner_order.get(tu.id)
+                        has_conv = dm_info is not None
+                        conv_id = dm_info[1] if dm_info else None
+                        in_shared_group = tu.id in group_peer_ids
+
+                        if has_conv and is_friend:
+                            rel_type, rel_label = "chatted", "Bạn bè • Đã nhắn tin"
+                        elif has_conv:
+                            rel_type, rel_label = "chatted", "Đã nhắn tin"
+                        elif is_friend:
+                            rel_type, rel_label = "friend", "Bạn bè"
+                        elif in_shared_group:
+                            rel_type, rel_label = "group_member", "Cùng nhóm"
+                        else:
+                            rel_type, rel_label = "other", ""
+
+                        return {
+                            "id": tu.id,
+                            "username": tu.username,
+                            "display_name": tp.get_display_name() if tp else tu.username,
+                            "avatar_url": tp.get_avatar_url() if tp else "",
+                            "phone": tp.phone if tp else "",
+                            "bio": tp.bio if tp else "",
+                            "gender": tp.get_gender_display() if tp and hasattr(tp, 'get_gender_display') else "Nam",
+                            "is_online": is_online,
+                            "has_conversation": has_conv,
+                            "conversation_id": conv_id,
+                            "is_friend": is_friend,
+                            "in_shared_group": in_shared_group,
+                            "relation_type": rel_type,
+                            "relation_label": rel_label,
+                            "has_sent_request": has_sent_req,
+                            "incoming_request_id": incoming_req.id if incoming_req else None
+                        }
+
+                    # Nếu query rỗng: ưu tiên người đã nhắn tin 1-1 -> bạn bè -> cùng nhóm -> người dùng thật (lọc acc clone)
                     if not phone_raw:
-                        suggested_users = list(User.objects.exclude(id=u_curr.id).select_related('profile')[:20])
-                        u_list = []
-                        for tu in suggested_users:
-                            tp = getattr(tu, 'profile', None)
-                            with self.lock:
-                                is_online = tu.username in self.clients_by_name
-                            is_friend = Friendship.are_friends(u_curr, tu)
-                            has_sent_req = FriendRequest.objects.filter(sender=u_curr, receiver=tu, status='pending').exists()
-                            incoming_req = FriendRequest.objects.filter(sender=tu, receiver=u_curr, status='pending').first()
-                            existing_conv = Conversation.objects.filter(is_group=False, memberships__user=u_curr).filter(memberships__user=tu).first()
-                            u_list.append({
-                                "id": tu.id,
-                                "username": tu.username,
-                                "display_name": tp.get_display_name() if tp else tu.username,
-                                "avatar_url": tp.get_avatar_url() if tp else "",
-                                "phone": tp.phone if tp else "",
-                                "bio": tp.bio if tp else "",
-                                "gender": tp.get_gender_display() if tp and hasattr(tp, 'get_gender_display') else "Nam",
-                                "is_online": is_online,
-                                "has_conversation": existing_conv is not None,
-                                "conversation_id": existing_conv.id if existing_conv else None,
-                                "is_friend": is_friend,
-                                "has_sent_request": has_sent_req,
-                                "incoming_request_id": incoming_req.id if incoming_req else None
-                            })
+                        candidate_ids = set(direct_partner_order.keys()) | friend_ids | group_peer_ids
+                        interacted_users = list(User.objects.filter(id__in=candidate_ids).exclude(id=u_curr.id).select_related('profile'))
+                        # Giữ mọi người đã nhắn tin trực tiếp hoặc kết bạn; lọc acc clone ở nhóm chung/gợi ý ngoài
+                        interacted_users = [
+                            tu for tu in interacted_users
+                            if (tu.id in direct_partner_order or tu.id in friend_ids or not is_clone_or_test_user(tu.username))
+                        ]
+
+                        def sort_key(tu):
+                            if tu.id in direct_partner_order:
+                                return (0, direct_partner_order[tu.id][0], tu.username.lower())
+                            if tu.id in friend_ids:
+                                return (1, 0, tu.username.lower())
+                            if tu.id in group_peer_ids:
+                                return (2, 0, tu.username.lower())
+                            return (3, 0, tu.username.lower())
+
+                        interacted_users.sort(key=sort_key)
+
+                        if scope == "group":
+                            # Tạo nhóm chat: chỉ hiển thị những người đã nhắn tin / bạn bè / cùng nhóm (fallback người dùng thật nếu chưa nhắn ai)
+                            suggested_users = interacted_users[:50]
+                            if not suggested_users:
+                                all_others = User.objects.exclude(id=u_curr.id).select_related('profile').order_by('-date_joined')[:60]
+                                suggested_users = [tu for tu in all_others if not is_clone_or_test_user(tu.username)][:20]
+                        else:
+                            seen_ids = {tu.id for tu in interacted_users}
+                            extra_real = []
+                            if len(interacted_users) < 20:
+                                for tu in User.objects.exclude(id=u_curr.id).exclude(id__in=seen_ids).select_related('profile').order_by('-date_joined')[:80]:
+                                    if not is_clone_or_test_user(tu.username):
+                                        extra_real.append(tu)
+                                        if len(interacted_users) + len(extra_real) >= 20:
+                                            break
+                            suggested_users = (interacted_users + extra_real)[:25]
+
+                        u_list = [serialize_candidate_user(tu) for tu in suggested_users]
                         protocol.send_packet(client_sock, {
                             "type": protocol.MSG_TYPE_SEARCH_USER_ACK,
                             "status": "found",
@@ -1427,7 +1527,23 @@ class ChatServer:
                     if digits_only:
                         search_q |= models.Q(profile__phone__icontains=digits_only) | models.Q(profile__phone__endswith=suffix) | models.Q(username__iexact=phone_raw)
 
-                    matched_users = list(User.objects.filter(search_q).exclude(id=u_curr.id).select_related('profile')[:10])
+                    raw_matched = list(User.objects.filter(search_q).exclude(id=u_curr.id).select_related('profile')[:50])
+                    query_explicit_clone = any(k in phone_raw.lower() for k in ("sim_user", "testuser", "socket_user", "desktop_user", "testreg"))
+                    if not query_explicit_clone:
+                        matched_users = [
+                            tu for tu in raw_matched
+                            if (tu.id in direct_partner_order or tu.id in friend_ids or not is_clone_or_test_user(tu.username))
+                        ]
+                    else:
+                        matched_users = raw_matched
+
+                    matched_users.sort(key=lambda tu: (
+                        0 if tu.id in direct_partner_order else (1 if tu.id in friend_ids else (2 if tu.id in group_peer_ids else 3)),
+                        direct_partner_order[tu.id][0] if tu.id in direct_partner_order else 0,
+                        tu.username.lower()
+                    ))
+                    matched_users = matched_users[:15]
+
                     if not matched_users:
                         protocol.send_packet(client_sock, {
                             "type": protocol.MSG_TYPE_SEARCH_USER_ACK,
@@ -1436,30 +1552,7 @@ class ChatServer:
                         })
                         continue
 
-                    users_list = []
-                    for tu in matched_users:
-                        tp = getattr(tu, 'profile', None)
-                        with self.lock:
-                            is_online = tu.username in self.clients_by_name
-                        is_friend = Friendship.are_friends(u_curr, tu)
-                        has_sent_req = FriendRequest.objects.filter(sender=u_curr, receiver=tu, status='pending').exists()
-                        incoming_req = FriendRequest.objects.filter(sender=tu, receiver=u_curr, status='pending').first()
-                        existing_conv = Conversation.objects.filter(is_group=False, memberships__user=u_curr).filter(memberships__user=tu).first()
-                        users_list.append({
-                            "id": tu.id,
-                            "username": tu.username,
-                            "display_name": tp.get_display_name() if tp else tu.username,
-                            "avatar_url": tp.get_avatar_url() if tp else "",
-                            "phone": tp.phone if tp else "",
-                            "bio": tp.bio if tp else "",
-                            "gender": tp.get_gender_display() if tp and hasattr(tp, 'get_gender_display') else "Nam",
-                            "is_online": is_online,
-                            "has_conversation": existing_conv is not None,
-                            "conversation_id": existing_conv.id if existing_conv else None,
-                            "is_friend": is_friend,
-                            "has_sent_request": has_sent_req,
-                            "incoming_request_id": incoming_req.id if incoming_req else None
-                        })
+                    users_list = [serialize_candidate_user(tu) for tu in matched_users]
 
                     protocol.send_packet(client_sock, {
                         "type": protocol.MSG_TYPE_SEARCH_USER_ACK,

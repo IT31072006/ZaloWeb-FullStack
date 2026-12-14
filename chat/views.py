@@ -19,6 +19,25 @@ from .models import UserProfile, Conversation, ConversationMember, Message, Task
 from .serializers import UserProfileSerializer, MessageSerializer, ConversationListSerializer
 
 
+import protocol
+
+CLONE_USER_PATTERNS = (
+    re.compile(r'^sim_user_\d+', re.IGNORECASE),
+    re.compile(r'^user_\d+(_[a-z0-9]+)?$', re.IGNORECASE),
+    re.compile(r'^test(user|reg)[a-z0-9_]*$', re.IGNORECASE),
+    re.compile(r'^socket_user_[a-z0-9]+$', re.IGNORECASE),
+    re.compile(r'^desktop_user_[a-z0-9_]+$', re.IGNORECASE),
+    re.compile(r'^vku_[0-9a-f]{6,}$', re.IGNORECASE),
+)
+
+
+def _is_clone_or_test_user(username: str) -> bool:
+    if not username:
+        return False
+    u = username.strip()
+    return any(p.match(u) for p in CLONE_USER_PATTERNS)
+
+
 @ensure_csrf_cookie
 def index_view(request):
     """Giao diện chính Zalo Web."""
@@ -494,10 +513,64 @@ def api_sync_messages(request, conversation_id):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def api_search_users(request):
-    """Tìm kiếm người dùng để nhắn tin 1-1 hoặc thêm vào nhóm."""
+    """Tìm kiếm người dùng để nhắn tin 1-1 hoặc thêm vào nhóm (ưu tiên người đã nhắn tin & bạn bè)."""
     query = request.GET.get('q', '').strip()
+    scope = request.GET.get('scope', '').strip().lower()
+    u_curr = request.user
+
+    friend_ids = set(Friendship.get_friend_ids(u_curr))
+    direct_partner_order = {}
+    direct_convs = (
+        Conversation.objects.filter(is_group=False, memberships__user=u_curr)
+        .exclude(name='Cloud của tôi')
+        .prefetch_related('memberships__user__profile')
+        .order_by('-updated_at')
+    )
+    rank_idx = 0
+    for dc in direct_convs:
+        for mem in dc.memberships.all():
+            if mem.user_id != u_curr.id and mem.user_id not in direct_partner_order:
+                direct_partner_order[mem.user_id] = (rank_idx, dc.id)
+                rank_idx += 1
+
+    group_peer_ids = set()
+    for gc in Conversation.objects.filter(is_group=True, memberships__user=u_curr).prefetch_related('memberships'):
+        for mem in gc.memberships.all():
+            if mem.user_id != u_curr.id:
+                group_peer_ids.add(mem.user_id)
+
+    def _sort_key(tu):
+        if tu.id in direct_partner_order:
+            return (0, direct_partner_order[tu.id][0], tu.username.lower())
+        if tu.id in friend_ids:
+            return (1, 0, tu.username.lower())
+        if tu.id in group_peer_ids:
+            return (2, 0, tu.username.lower())
+        return (3, 0, tu.username.lower())
+
     if not query:
-        users = User.objects.exclude(id=request.user.id)[:20]
+        candidate_ids = set(direct_partner_order.keys()) | friend_ids | group_peer_ids
+        interacted = [
+            tu for tu in User.objects.filter(id__in=candidate_ids).exclude(id=u_curr.id).select_related('profile')
+            if (tu.id in direct_partner_order or tu.id in friend_ids or not _is_clone_or_test_user(tu.username))
+        ]
+        interacted.sort(key=_sort_key)
+
+        if scope == 'group':
+            users = interacted[:50]
+            if not users:
+                others = User.objects.exclude(id=u_curr.id).select_related('profile').order_by('-date_joined')[:60]
+                users = [tu for tu in others if not _is_clone_or_test_user(tu.username)][:20]
+        else:
+            seen_ids = {tu.id for tu in interacted}
+            extra_real = []
+            if len(interacted) < 20:
+                for tu in User.objects.exclude(id=u_curr.id).exclude(id__in=seen_ids).select_related('profile').order_by('-date_joined')[:80]:
+                    if not _is_clone_or_test_user(tu.username):
+                        extra_real.append(tu)
+                        if len(interacted) + len(extra_real) >= 20:
+                            break
+            users = (interacted + extra_real)[:25]
     else:
         digits_only = re.sub(r'\D', '', query)
         q_filter = (
@@ -513,11 +586,35 @@ def api_search_users(request):
             q_filter |= models.Q(profile__phone__icontains=normalized)
             q_filter |= models.Q(profile__phone__endswith=suffix)
 
-        users = User.objects.exclude(id=request.user.id).filter(q_filter)[:20]
+        raw_users = list(User.objects.exclude(id=u_curr.id).filter(q_filter).select_related('profile')[:50])
+        query_explicit_clone = any(k in query.lower() for k in ('sim_user', 'testuser', 'socket_user', 'desktop_user', 'testreg'))
+        if not query_explicit_clone:
+            users = [
+                tu for tu in raw_users
+                if (tu.id in direct_partner_order or tu.id in friend_ids or not _is_clone_or_test_user(tu.username))
+            ]
+        else:
+            users = raw_users
+        users.sort(key=_sort_key)
+        users = users[:20]
 
     result = []
     for u in users:
         profile = getattr(u, 'profile', None)
+        dm_info = direct_partner_order.get(u.id)
+        has_conv = dm_info is not None
+        is_friend = u.id in friend_ids
+        in_shared_group = u.id in group_peer_ids
+        if has_conv and is_friend:
+            rel_type, rel_label = 'chatted', 'Bạn bè • Đã nhắn tin'
+        elif has_conv:
+            rel_type, rel_label = 'chatted', 'Đã nhắn tin'
+        elif is_friend:
+            rel_type, rel_label = 'friend', 'Bạn bè'
+        elif in_shared_group:
+            rel_type, rel_label = 'group_member', 'Cùng nhóm'
+        else:
+            rel_type, rel_label = 'other', ''
         result.append({
             'id': u.id,
             'username': u.username,
@@ -525,7 +622,13 @@ def api_search_users(request):
             'avatar_url': profile.get_avatar_url() if profile else None,
             'phone': profile.phone if profile else '',
             'bio': profile.bio if profile else '',
-            'is_online': profile.is_online if profile else False
+            'is_online': profile.is_online if profile else False,
+            'has_conversation': has_conv,
+            'conversation_id': dm_info[1] if dm_info else None,
+            'is_friend': is_friend,
+            'in_shared_group': in_shared_group,
+            'relation_type': rel_type,
+            'relation_label': rel_label,
         })
     return Response(result)
 
@@ -946,16 +1049,46 @@ def api_tasks(request):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def api_search_messages(request, conversation_id):
-    """Tìm kiếm tin nhắn theo từ khóa trong một cuộc hội thoại."""
+    """Tìm kiếm tin nhắn theo từ khóa trong một cuộc hội thoại (hỗ trợ cả tin nhắn mã hóa E2EE)."""
     user = request.user
     conversation = get_object_or_404(Conversation, id=conversation_id, memberships__user=user)
-    query = request.GET.get('q', '').strip()
+    query = request.GET.get('q', '').strip().lower()
     if not query:
         return Response([])
 
-    messages = conversation.messages.filter(content__icontains=query).select_related('sender__profile').order_by('-created_at')[:30]
-    serializer = MessageSerializer(messages, many=True, context={'request': request})
-    return Response(serializer.data)
+    qs = (
+        conversation.messages
+        .exclude(deleted_by=user)
+        .filter(is_recalled=False)
+        .select_related('sender__profile')
+        .order_by('-created_at')[:200]
+    )
+    matched = []
+    for m in qs:
+        raw_c = m.content or ''
+        plain_c = raw_c
+        if raw_c.startswith('[ENC:AES-256-GCM]'):
+            try:
+                plain_c = protocol.decrypt_payload(raw_c[len('[ENC:AES-256-GCM]'):])
+            except Exception:
+                plain_c = raw_c
+        att_name = (m.attachment_name or '').lower()
+        loc_addr = (m.location_address or '').lower()
+        if query in plain_c.lower() or query in att_name or query in loc_addr:
+            matched.append(m)
+            if len(matched) >= 30:
+                break
+
+    serializer = MessageSerializer(matched, many=True, context={'request': request})
+    data = serializer.data
+    for item in data:
+        raw_c = item.get('content') or ''
+        if raw_c.startswith('[ENC:AES-256-GCM]'):
+            try:
+                item['content'] = protocol.decrypt_payload(raw_c[len('[ENC:AES-256-GCM]'):])
+            except Exception:
+                pass
+    return Response(data)
 
 
 @api_view(['POST'])

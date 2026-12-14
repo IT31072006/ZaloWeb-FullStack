@@ -1248,7 +1248,7 @@ body.dark-theme .call-card-retry-btn:hover {
   font-weight: 600;
   color: var(--zalo-text-secondary);
 }
-.form-group-item input,
+.form-group-item input:not([type="checkbox"]):not([type="radio"]),
 .form-group-item textarea,
 .form-group-item select {
   width: 100%;
@@ -1262,9 +1262,188 @@ body.dark-theme .call-card-retry-btn:hover {
   outline: none;
   font-family: inherit;
 }
-.form-group-item input:focus,
+.form-group-item input:not([type="checkbox"]):not([type="radio"]):focus,
 .form-group-item textarea:focus {
   border-color: var(--zalo-primary);
+}
+
+/* Create Group Modal - Clean Zalo Member Picker */
+.create-group-modal-card {
+  max-width: 480px;
+  width: 92%;
+}
+.group-members-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.group-selected-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--zalo-primary);
+  background: rgba(0, 104, 255, 0.08);
+  padding: 2px 9px;
+  border-radius: 12px;
+  white-space: nowrap;
+}
+.group-member-search-wrapper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: 1px solid var(--zalo-border);
+  border-radius: 8px;
+  background: #f8fafc;
+  margin-top: 4px;
+  margin-bottom: 6px;
+}
+.group-member-search-wrapper:focus-within {
+  border-color: var(--zalo-primary);
+  background: #ffffff;
+}
+.group-member-search-wrapper svg {
+  width: 16px;
+  height: 16px;
+  fill: var(--zalo-text-muted);
+  flex-shrink: 0;
+}
+.form-group-item .group-member-search-wrapper input {
+  border: none;
+  background: transparent;
+  padding: 8px 0;
+  font-size: 13.5px;
+  color: var(--zalo-text-primary);
+}
+.group-members-list {
+  max-height: 260px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 2px 2px 0;
+}
+.form-group-item label.group-member-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  margin: 0;
+  font-weight: 400;
+  color: var(--zalo-text-primary);
+  transition: background-color 0.15s ease;
+  user-select: none;
+}
+.form-group-item label.group-member-item:hover {
+  background-color: #f1f5f9;
+}
+.form-group-item label.group-member-item.selected {
+  background-color: #ebf4ff;
+}
+.form-group-item label.group-member-item input.member-checkbox {
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+  max-width: 18px;
+  margin: 0;
+  padding: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+  accent-color: var(--zalo-primary);
+}
+.group-member-avatar-wrap {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+}
+.group-member-avatar-wrap img {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+}
+.group-member-online-dot {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--zalo-online-green);
+  border: 2px solid #ffffff;
+}
+.group-member-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.3;
+}
+.group-member-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.group-member-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--zalo-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.group-member-sub {
+  font-size: 12px;
+  color: var(--zalo-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.group-member-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.group-member-tag.tag-chatted {
+  background: rgba(0, 104, 255, 0.1);
+  color: #0068ff;
+}
+.group-member-tag.tag-friend {
+  background: rgba(16, 185, 129, 0.12);
+  color: #059669;
+}
+.group-member-tag.tag-group {
+  background: rgba(100, 116, 139, 0.12);
+  color: #475569;
+}
+.group-members-empty {
+  padding: 24px 14px;
+  text-align: center;
+  color: var(--zalo-text-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+body.dark-theme .group-member-search-wrapper {
+  background: #1e293b;
+  border-color: #334155;
+}
+body.dark-theme .form-group-item label.group-member-item:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+}
+body.dark-theme .form-group-item label.group-member-item.selected {
+  background-color: rgba(0, 104, 255, 0.22);
+}
+body.dark-theme .group-member-online-dot {
+  border-color: #1e293b;
 }
 
 .modal-footer {
@@ -1925,6 +2104,59 @@ body.dark-theme .system-status-box {
   color: var(--zalo-primary);
   font-weight: 600;
   white-space: nowrap;
+}
+.search-nav-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 4px;
+}
+.search-nav-btn {
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--zalo-border);
+  background: var(--zalo-sidebar-bg);
+  color: var(--zalo-text-secondary);
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.search-nav-btn:hover {
+  background: rgba(0, 104, 255, 0.1);
+  color: var(--zalo-primary);
+  border-color: var(--zalo-primary);
+}
+.message-row.search-match-row {
+  background-color: rgba(255, 235, 59, 0.18);
+  border-radius: 10px;
+  padding: 6px 8px;
+}
+.message-row.search-active-row {
+  background-color: rgba(250, 204, 21, 0.34);
+  box-shadow: 0 0 0 2px rgba(234, 179, 8, 0.55);
+}
+mark.in-chat-search-mark {
+  background: #fde047;
+  color: #111827;
+  padding: 0 2px;
+  border-radius: 3px;
+  font-weight: 600;
+}
+.in-chat-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 16px;
+  text-align: center;
+  color: var(--zalo-text-muted);
+  font-size: 13.5px;
+  gap: 6px;
 }
 .search-close-btn {
   background: transparent;

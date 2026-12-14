@@ -75,7 +75,12 @@ const state = {
   // Phase 5: Advanced Features
   isScreenSharing: false,
   screenStream: null,
-  cloudFilterCat: 'all'
+  cloudFilterCat: 'all',
+  inChatSearchQuery: '',
+  inChatSearchMatches: [],
+  inChatSearchActiveIndex: -1,
+  groupMemberCandidates: [],
+  selectedGroupMemberIds: new Set()
 };
 
 // Network & Socket Monitor Global Stats (LTM Performance)
@@ -690,6 +695,12 @@ function renderConversationsList() {
 async function selectConversation(convId) {
   state.currentConversationId = convId;
   cancelReply();
+  // Đóng và reset tìm kiếm trong hội thoại cũ khi chuyển cuộc trò chuyện
+  const prevSearchBar = document.getElementById('inChatSearchBar');
+  const prevSearchInput = document.getElementById('inChatSearchInput');
+  if (prevSearchBar) prevSearchBar.style.display = 'none';
+  if (prevSearchInput) prevSearchInput.value = '';
+  resetInChatSearchUI();
   renderConversationsList();
 
   try {
@@ -1422,7 +1433,7 @@ function buildMessageRowElement(msg) {
     if (textContent.startsWith('[ENC:AES-256-GCM]')) {
       textContent = textContent.replace('[ENC:AES-256-GCM]', '');
     }
-    bodyHtml = `<div>${escapeHtml(textContent)}</div>`;
+    bodyHtml = `<div class="msg-text-body">${escapeHtml(textContent)}</div>`;
   }
 
   let quoteHtml = '';
@@ -2267,7 +2278,7 @@ async function sendTextMessage() {
     if (!res.ok) {
       showToast(result.error || "Gửi tin nhắn thất bại!");
     } else if (result.id) {
-      optimisticMsg.id = result.id;
+      syncOptimisticMessageId(tempMsgId, result.id, result);
     }
   } catch (err) {
     console.error("Lỗi gửi tin nhắn:", err);
@@ -2874,7 +2885,7 @@ async function _uploadRecordedAudioFile(file, durationSec = 0) {
     const newMsg = await res.json();
     if (res.ok) {
       if (newMsg && newMsg.id) {
-        optimisticMsg.id = newMsg.id;
+        syncOptimisticMessageId(tempMsgId, newMsg.id, newMsg);
       }
       showToast("Đã gửi tin nhắn thoại thành công!");
     } else {
@@ -3502,32 +3513,279 @@ async function loadUsersForNewChat(query = '') {
   }
 }
 
+function isCloneOrTestUsername(username) {
+  if (!username) return false;
+  const u = String(username).trim();
+  return /^(sim_user_\d+|user_\d+(_[a-z0-9]+)?|test(user|reg)[a-z0-9_]*|socket_user_[a-z0-9]+|desktop_user_[a-z0-9_]+|vku_[0-9a-f]{6,})$/i.test(u);
+}
+
+function updateGroupSelectedCountUI() {
+  const countEl = document.getElementById('groupSelectedCount');
+  if (countEl) {
+    countEl.innerText = `Đã chọn ${state.selectedGroupMemberIds.size}`;
+  }
+}
+
+function renderGroupMemberCandidates(list) {
+  const container = document.getElementById('groupMembersList');
+  if (!container) return;
+  container.innerHTML = '';
+
+  if (!list || list.length === 0) {
+    container.innerHTML = `
+      <div class="group-members-empty">
+        <div style="font-size:24px; margin-bottom:4px;">👥</div>
+        <div>Không tìm thấy bạn bè hoặc người đã nhắn tin phù hợp.</div>
+      </div>
+    `;
+    return;
+  }
+
+  list.forEach(u => {
+    const uid = Number(u.id);
+    const isChecked = state.selectedGroupMemberIds.has(uid);
+    const dispName = u.display_name || u.username || 'Người dùng';
+    const fallbackAv = makeInitialsAvatar(dispName);
+    const avUrl = u.avatar_url || fallbackAv;
+
+    let tagHtml = '';
+    if (u.relation_type === 'chatted') {
+      tagHtml = `<span class="group-member-tag tag-chatted">${escapeHtml(u.relation_label || 'Đã nhắn tin')}</span>`;
+    } else if (u.relation_type === 'friend') {
+      tagHtml = `<span class="group-member-tag tag-friend">${escapeHtml(u.relation_label || 'Bạn bè')}</span>`;
+    } else if (u.relation_type === 'group_member') {
+      tagHtml = `<span class="group-member-tag tag-group">${escapeHtml(u.relation_label || 'Cùng nhóm')}</span>`;
+    }
+
+    const subText = u.phone ? `${u.phone} • @${u.username}` : `@${u.username}`;
+
+    const row = document.createElement('label');
+    row.className = `group-member-item${isChecked ? ' selected' : ''}`;
+    row.innerHTML = `
+      <input type="checkbox" value="${uid}" class="member-checkbox" ${isChecked ? 'checked' : ''}>
+      <div class="group-member-avatar-wrap">
+        <img src="${avUrl}" onerror="this.onerror=null; this.src='${fallbackAv}';" alt="">
+        ${u.is_online ? '<span class="group-member-online-dot"></span>' : ''}
+      </div>
+      <div class="group-member-info">
+        <div class="group-member-name-row">
+          <span class="group-member-name" title="${escapeHtml(dispName)}">${escapeHtml(dispName)}</span>
+          ${tagHtml}
+        </div>
+        <div class="group-member-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
+      </div>
+    `;
+
+    const cb = row.querySelector('.member-checkbox');
+    cb.addEventListener('change', () => {
+      if (cb.checked) {
+        state.selectedGroupMemberIds.add(uid);
+        row.classList.add('selected');
+      } else {
+        state.selectedGroupMemberIds.delete(uid);
+        row.classList.remove('selected');
+      }
+      updateGroupSelectedCountUI();
+    });
+    container.appendChild(row);
+  });
+}
+
+let _groupSearchDebounceTimer = null;
+async function handleGroupMemberSearchInput(rawQuery) {
+  const q = (rawQuery || '').trim().toLowerCase();
+  const baseList = state.groupMemberCandidates || [];
+
+  if (!q) {
+    renderGroupMemberCandidates(baseList);
+    return;
+  }
+
+  const localFiltered = baseList.filter(u =>
+    (u.display_name || '').toLowerCase().includes(q) ||
+    (u.username || '').toLowerCase().includes(q) ||
+    (u.phone || '').toLowerCase().includes(q)
+  );
+  renderGroupMemberCandidates(localFiltered);
+
+  // Tìm bổ sung trên máy chủ nếu từ khóa >= 2 ký tự
+  if (_groupSearchDebounceTimer) clearTimeout(_groupSearchDebounceTimer);
+  if (q.length >= 2) {
+    _groupSearchDebounceTimer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/users/search/?q=${encodeURIComponent(rawQuery.trim())}`);
+        if (!res.ok) return;
+        const remoteUsers = await res.json();
+        const curInput = (document.getElementById('groupMemberSearchInput')?.value || '').trim().toLowerCase();
+        if (curInput !== q) return;
+
+        const mergedMap = new Map();
+        localFiltered.forEach(u => mergedMap.set(Number(u.id), u));
+        (remoteUsers || []).forEach(u => {
+          const uid = Number(u.id);
+          if (!uid || uid === Number(state.currentUser?.id)) return;
+          if (!mergedMap.has(uid)) {
+            mergedMap.set(uid, u);
+          }
+        });
+        renderGroupMemberCandidates(Array.from(mergedMap.values()));
+      } catch (e) {}
+    }, 180);
+  }
+}
+
 async function openCreateGroupModal() {
   const container = document.getElementById('groupMembersList');
   if (!container) return;
-  container.innerHTML = 'Đang tải người dùng...';
+
+  const nameInput = document.getElementById('newGroupNameInput');
+  const searchInput = document.getElementById('groupMemberSearchInput');
+  if (nameInput) nameInput.value = '';
+  if (searchInput) searchInput.value = '';
+
+  state.selectedGroupMemberIds = new Set();
+  updateGroupSelectedCountUI();
+  container.innerHTML = '<div class="group-members-empty">Đang tải danh sách bạn bè &amp; người đã nhắn tin...</div>';
   openModal('createGroupModal');
 
-  try {
-    const res = await fetch('/api/users/search/');
-    const users = await res.json();
-    container.innerHTML = '';
-    users.forEach(u => {
-      const row = document.createElement('label');
-      row.style.display = 'flex';
-      row.style.alignItems = 'center';
-      row.style.gap = '8px';
-      row.style.cursor = 'pointer';
-      row.style.padding = '4px 0';
-      row.innerHTML = `
-        <input type="checkbox" value="${u.id}" class="member-checkbox">
-        <img src="${u.avatar_url}" style="width:30px;height:30px;border-radius:50%;object-fit:cover;">
-        <span style="font-size:13.5px; font-weight:500;">${escapeHtml(u.display_name)} (@${escapeHtml(u.username)})</span>
-      `;
-      container.appendChild(row);
+  const myId = Number(state.currentUser?.id || 0);
+  const myUsername = (state.currentUser?.username || '').toLowerCase();
+  const candidatesMap = new Map();
+
+  // 1. Ưu tiên thu thập những người đã nhắn tin trực tiếp 1-1 từ danh sách hội thoại hiện tại
+  let dmRank = 0;
+  (state.conversations || []).forEach(conv => {
+    if (conv.is_cloud || conv.title === 'Cloud của tôi') return;
+    const members = Array.isArray(conv.members) ? conv.members : [];
+    members.forEach(m => {
+      const uid = Number(m.id || 0);
+      const uname = (m.username || '').trim();
+      if (!uid || uid === myId || (uname && uname.toLowerCase() === myUsername)) return;
+      if (!conv.is_group) {
+        if (!candidatesMap.has(uid)) {
+          candidatesMap.set(uid, {
+            id: uid,
+            username: uname || String(uid),
+            display_name: m.display_name || conv.title || uname,
+            avatar_url: m.avatar_url || conv.avatar_url || '',
+            phone: m.phone || '',
+            is_online: !!m.is_online,
+            has_conversation: true,
+            is_friend: false,
+            relation_type: 'chatted',
+            relation_label: 'Đã nhắn tin',
+            _priority: 0,
+            _order: dmRank++
+          });
+        }
+      } else if (!isCloneOrTestUsername(uname)) {
+        if (!candidatesMap.has(uid)) {
+          candidatesMap.set(uid, {
+            id: uid,
+            username: uname || String(uid),
+            display_name: m.display_name || uname,
+            avatar_url: m.avatar_url || '',
+            phone: m.phone || '',
+            is_online: !!m.is_online,
+            has_conversation: false,
+            is_friend: false,
+            relation_type: 'group_member',
+            relation_label: 'Cùng nhóm',
+            _priority: 2,
+            _order: 1000 + candidatesMap.size
+          });
+        }
+      }
     });
+  });
+
+  try {
+    // 2. Lấy thêm từ API /api/users/search/?scope=group và /api/contacts/ song song
+    const [searchRes, contactsRes] = await Promise.all([
+      fetch('/api/users/search/?scope=group').catch(() => null),
+      fetch('/api/contacts/').catch(() => null)
+    ]);
+
+    const contacts = (contactsRes && contactsRes.ok) ? await contactsRes.json() : [];
+    (Array.isArray(contacts) ? contacts : []).forEach(c => {
+      const uid = Number(c.id || 0);
+      if (!uid || uid === myId) return;
+      const existing = candidatesMap.get(uid);
+      if (existing) {
+        existing.is_friend = true;
+        if (existing.has_conversation) {
+          existing.relation_label = 'Bạn bè • Đã nhắn tin';
+        }
+        if (c.phone && !existing.phone) existing.phone = c.phone;
+        if (c.avatar_url && !existing.avatar_url) existing.avatar_url = c.avatar_url;
+      } else {
+        candidatesMap.set(uid, {
+          id: uid,
+          username: c.username || String(uid),
+          display_name: c.display_name || c.username,
+          avatar_url: c.avatar_url || '',
+          phone: c.phone || '',
+          is_online: !!c.is_online,
+          has_conversation: false,
+          is_friend: true,
+          relation_type: 'friend',
+          relation_label: 'Bạn bè',
+          _priority: 1,
+          _order: 500 + candidatesMap.size
+        });
+      }
+    });
+
+    const serverUsers = (searchRes && searchRes.ok) ? await searchRes.json() : [];
+    (Array.isArray(serverUsers) ? serverUsers : []).forEach((u, idx) => {
+      const uid = Number(u.id || 0);
+      const uname = (u.username || '').trim();
+      if (!uid || uid === myId || (uname && uname.toLowerCase() === myUsername)) return;
+      const isDirectOrFriend = !!(u.has_conversation || u.is_friend);
+      if (!isDirectOrFriend && isCloneOrTestUsername(uname)) return;
+
+      const existing = candidatesMap.get(uid);
+      if (existing) {
+        if (u.phone && !existing.phone) existing.phone = u.phone;
+        if (u.avatar_url) existing.avatar_url = u.avatar_url;
+        if (u.display_name) existing.display_name = u.display_name;
+        if (u.is_online !== undefined) existing.is_online = !!u.is_online;
+        if (u.is_friend) {
+          existing.is_friend = true;
+          if (existing.has_conversation) existing.relation_label = 'Bạn bè • Đã nhắn tin';
+        }
+      } else {
+        // Chỉ thêm từ server nếu là người đã nhắn tin / bạn bè / cùng nhóm (hoặc danh sách đang rỗng)
+        const relType = u.relation_type || (u.has_conversation ? 'chatted' : (u.is_friend ? 'friend' : (u.in_shared_group ? 'group_member' : 'other')));
+        if (relType === 'other' && candidatesMap.size > 0) return;
+        const prio = relType === 'chatted' ? 0 : (relType === 'friend' ? 1 : (relType === 'group_member' ? 2 : 3));
+        candidatesMap.set(uid, {
+          ...u,
+          id: uid,
+          relation_type: relType,
+          relation_label: u.relation_label || (relType === 'chatted' ? 'Đã nhắn tin' : (relType === 'friend' ? 'Bạn bè' : (relType === 'group_member' ? 'Cùng nhóm' : ''))),
+          _priority: prio,
+          _order: prio === 0 ? (dmRank + idx) : (1000 + idx)
+        });
+      }
+    });
+
+    const sorted = Array.from(candidatesMap.values()).sort((a, b) => {
+      if (a._priority !== b._priority) return a._priority - b._priority;
+      if (a._order !== b._order) return a._order - b._order;
+      return (a.display_name || '').localeCompare(b.display_name || '', 'vi');
+    });
+
+    state.groupMemberCandidates = sorted;
+    renderGroupMemberCandidates(sorted);
   } catch (err) {
-    container.innerHTML = 'Không thể tải danh sách người dùng!';
+    if (candidatesMap.size > 0) {
+      const sorted = Array.from(candidatesMap.values()).sort((a, b) => a._priority - b._priority || a._order - b._order);
+      state.groupMemberCandidates = sorted;
+      renderGroupMemberCandidates(sorted);
+    } else {
+      container.innerHTML = '<div class="group-members-empty" style="color:#d32f2f;">Không thể tải danh sách người dùng!</div>';
+    }
   }
 }
 
@@ -3537,8 +3795,13 @@ async function submitCreateGroup() {
     showToast("Vui lòng đặt tên nhóm!");
     return;
   }
-  const checkboxes = document.querySelectorAll('.member-checkbox:checked');
-  const memberIds = Array.from(checkboxes).map(cb => parseInt(cb.value));
+  const checkedFromDom = Array.from(document.querySelectorAll('.member-checkbox:checked')).map(cb => parseInt(cb.value));
+  const memberIds = Array.from(new Set([...Array.from(state.selectedGroupMemberIds), ...checkedFromDom].filter(id => Number.isFinite(id) && id > 0)));
+
+  if (memberIds.length === 0) {
+    showToast("Vui lòng chọn ít nhất 1 thành viên để tạo nhóm!");
+    return;
+  }
 
   try {
     const res = await fetch('/api/conversations/create/', {
@@ -3559,6 +3822,8 @@ async function submitCreateGroup() {
       showToast(`Đã tạo nhóm: ${name}`);
       await loadConversations();
       selectConversation(data.id);
+    } else {
+      showToast(data.error || "Không thể tạo nhóm!");
     }
   } catch (err) {
     showToast("Lỗi khi tạo nhóm!");
@@ -3605,30 +3870,311 @@ function initEmojiPicker() {
   });
 }
 
-// In-chat Search Logic
-async function handleInChatSearch(query) {
+// In-chat Search Logic (hỗ trợ đồng bộ ID optimistic, tô sáng từ khóa, tự động cuộn & điều hướng kết quả)
+let _inChatSearchSeq = 0;
+let _inChatSearchTimer = null;
+
+function syncOptimisticMessageId(tempId, realId, extra = {}) {
+  if (!tempId || !realId) return;
+  const targetMsg = state.messages.find(m =>
+    String(m.id) === String(tempId) || (m.temp_id && String(m.temp_id) === String(tempId))
+  );
+  if (targetMsg) {
+    targetMsg.temp_id = targetMsg.temp_id || tempId;
+    targetMsg.id = realId;
+    if (extra.formatted_time) targetMsg.formatted_time = extra.formatted_time;
+    if (extra.attachment_url) targetMsg.attachment_url = extra.attachment_url;
+  }
+  if (String(state.lastMessageId) === String(tempId)) {
+    state.lastMessageId = realId;
+  }
+
+  const row = document.querySelector(`.message-row[data-msg-id="${tempId}"]`) ||
+              document.querySelector(`.message-row[data-msg-id="${realId}"]`);
+  if (row) {
+    row.dataset.msgId = String(realId);
+    row.dataset.tempId = String(tempId);
+    row.querySelectorAll('.react-btn, .reaction-pill, .msg-action-icon-btn, .msg-more-item').forEach(el => {
+      const onclickAttr = el.getAttribute('onclick');
+      if (onclickAttr && onclickAttr.includes(String(tempId))) {
+        el.setAttribute('onclick', onclickAttr.replaceAll(String(tempId), String(realId)));
+      }
+    });
+    const moreMenu = row.querySelector(`#msgMoreMenu_${tempId}`);
+    if (moreMenu) moreMenu.id = `msgMoreMenu_${realId}`;
+    if (extra.attachment_url) {
+      const playBtn = row.querySelector('.audio-play-btn');
+      if (playBtn) {
+        playBtn.setAttribute('onclick', `togglePlayAudio(this, '${extra.attachment_url}')`);
+      }
+    }
+  }
+}
+
+function _clearSearchHighlights(timeline) {
+  if (!timeline) return;
+  timeline.querySelectorAll('mark.in-chat-search-mark').forEach(mark => {
+    const parent = mark.parentNode;
+    if (!parent) return;
+    parent.replaceChild(document.createTextNode(mark.textContent || ''), mark);
+    parent.normalize();
+  });
+}
+
+function _highlightKeywordInRow(row, query) {
+  if (!row || !query) return;
+  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`(${escaped})`, 'gi');
+  const targets = row.querySelectorAll('.msg-text-body, .file-name, .msg-bubble > div:not(.msg-meta-row):not(.msg-quote-card):not(.code-snippet-box):not(.msg-recalled-text):not(.msg-call-card):not(.msg-location-card)');
+  targets.forEach(el => {
+    if (el.querySelector('a, img, video, audio, button, pre, code')) return;
+    const rawText = el.textContent || '';
+    if (!regex.test(rawText)) return;
+    regex.lastIndex = 0;
+    const parts = rawText.split(regex);
+    el.innerHTML = parts.map((part, idx) =>
+      idx % 2 === 1
+        ? `<mark class="in-chat-search-mark">${escapeHtml(part)}</mark>`
+        : escapeHtml(part)
+    ).join('');
+  });
+}
+
+function resetInChatSearchUI() {
   const countSpan = document.getElementById('searchResultCount');
-  if (!query || !state.currentConversationId) {
-    if (countSpan) countSpan.innerText = '';
-    document.querySelectorAll('.message-row').forEach(row => row.style.display = 'flex');
+  const navControls = document.getElementById('searchNavControls');
+  const timeline = document.getElementById('chatTimeline');
+
+  state.inChatSearchQuery = '';
+  state.inChatSearchMatches = [];
+  state.inChatSearchActiveIndex = -1;
+
+  if (countSpan) countSpan.innerText = '';
+  if (navControls) navControls.style.display = 'none';
+  if (!timeline) return;
+
+  // Xóa các phần tử phụ tạo ra trong lúc tìm kiếm
+  timeline.querySelectorAll('.in-chat-search-empty, [data-search-injected="1"]').forEach(el => el.remove());
+  _clearSearchHighlights(timeline);
+
+  timeline.querySelectorAll('.message-row').forEach(row => {
+    row.style.display = 'flex';
+    row.style.backgroundColor = '';
+    row.classList.remove('search-match-row', 'search-active-row');
+  });
+  timeline.querySelectorAll('.date-divider').forEach(div => {
+    div.style.display = 'flex';
+  });
+  timeline.querySelectorAll('.system-message-row').forEach(sys => {
+    sys.style.display = 'flex';
+  });
+}
+
+function focusInChatSearchMatch(index) {
+  const matches = state.inChatSearchMatches || [];
+  const countSpan = document.getElementById('searchResultCount');
+  if (matches.length === 0) return;
+
+  const safeIdx = ((index % matches.length) + matches.length) % matches.length;
+  state.inChatSearchActiveIndex = safeIdx;
+
+  matches.forEach((row, idx) => {
+    row.classList.toggle('search-active-row', idx === safeIdx);
+  });
+
+  if (countSpan) {
+    countSpan.innerText = matches.length === 1
+      ? '1 kết quả'
+      : `${safeIdx + 1}/${matches.length} kết quả`;
+  }
+
+  const activeRow = matches[safeIdx];
+  const timeline = document.getElementById('chatTimeline');
+  if (activeRow) {
+    requestAnimationFrame(() => {
+      if (timeline && timeline.scrollHeight <= timeline.clientHeight) {
+        timeline.scrollTop = 0;
+      } else {
+        activeRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  }
+}
+
+function navigateInChatSearch(delta) {
+  if (!state.inChatSearchMatches || state.inChatSearchMatches.length === 0) return;
+  focusInChatSearchMatch(state.inChatSearchActiveIndex + delta);
+}
+
+async function handleInChatSearch(query) {
+  const trimmed = (query || '').trim();
+  const countSpan = document.getElementById('searchResultCount');
+  const navControls = document.getElementById('searchNavControls');
+  const timeline = document.getElementById('chatTimeline');
+
+  if (!trimmed || !state.currentConversationId) {
+    _inChatSearchSeq++;
+    resetInChatSearchUI();
     return;
   }
 
-  try {
-    const res = await fetch(`/api/conversations/${state.currentConversationId}/search/?q=${encodeURIComponent(query)}`);
-    const results = await res.json();
-    if (countSpan) countSpan.innerText = `${results.length} kết quả`;
+  const reqSeq = ++_inChatSearchSeq;
+  const convId = state.currentConversationId;
+  state.inChatSearchQuery = trimmed;
+  const qLower = trimmed.toLowerCase();
 
-    const matchedIds = new Set(results.map(r => String(r.id)));
-    document.querySelectorAll('.message-row').forEach(row => {
-      if (matchedIds.has(row.dataset.msgId)) {
-        row.style.display = 'flex';
-        row.style.backgroundColor = 'rgba(255, 235, 59, 0.2)';
-      } else {
-        row.style.display = 'none';
-        row.style.backgroundColor = 'transparent';
+  try {
+    let serverResults = [];
+    try {
+      const res = await fetch(`/api/conversations/${convId}/search/?q=${encodeURIComponent(trimmed)}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) serverResults = data;
+      }
+    } catch (fetchErr) {
+      console.warn("Lỗi API tìm kiếm tin nhắn, dùng bộ lọc cục bộ:", fetchErr);
+    }
+
+    // Hủy nếu người dùng đã nhập truy vấn mới hơn hoặc đổi hội thoại
+    if (reqSeq !== _inChatSearchSeq || convId !== state.currentConversationId) return;
+    if (!timeline) return;
+
+    // Gộp kết quả từ server và state.messages (đảm bảo khớp cả tin nhắn optimistic vừa gửi)
+    const matchedMsgsById = new Map();
+    const matchedKeySet = new Set();
+
+    const addMatchKey = (msg) => {
+      if (!msg) return;
+      if (msg.id !== undefined && msg.id !== null) matchedKeySet.add(String(msg.id));
+      if (msg.temp_id !== undefined && msg.temp_id !== null) matchedKeySet.add(String(msg.temp_id));
+    };
+
+    const aliasByMsgKey = new Map(); // idKey -> Set(all equivalent id/temp_id strings)
+
+    const registerAliases = (idKey, ids) => {
+      if (!aliasByMsgKey.has(idKey)) aliasByMsgKey.set(idKey, new Set());
+      const s = aliasByMsgKey.get(idKey);
+      ids.forEach(v => {
+        if (v !== undefined && v !== null && String(v) !== '') {
+          s.add(String(v));
+          matchedKeySet.add(String(v));
+        }
+      });
+    };
+
+    serverResults.forEach(r => {
+      if (!r || r.is_recalled) return;
+      const rKey = String(r.id);
+      matchedMsgsById.set(rKey, r);
+      const aliases = [r.id, r.temp_id];
+      // Liên kết thêm với state.messages trong trường hợp DOM đang giữ temp_id
+      const linked = state.messages.find(m =>
+        String(m.id) === rKey ||
+        (m.temp_id && String(m.temp_id) === rKey) ||
+        (m.is_me && m.content && r.content && m.content === r.content && m.id >= 1000000000000)
+      );
+      if (linked) {
+        aliases.push(linked.id, linked.temp_id);
+      }
+      registerAliases(rKey, aliases);
+    });
+
+    state.messages.forEach(m => {
+      if (!m || m.is_recalled) return;
+      const txt = (m.content || '').toLowerCase();
+      const att = (m.attachment_name || '').toLowerCase();
+      const loc = (m.location_address || '').toLowerCase();
+      if (txt.includes(qLower) || att.includes(qLower) || loc.includes(qLower)) {
+        const mKey = String(m.id);
+        addMatchKey(m);
+        // Nếu đã có bản ghi tương đương từ serverResults (trùng id hoặc temp_id), không thêm trùng
+        const alreadyTracked = Array.from(aliasByMsgKey.values()).some(s =>
+          s.has(mKey) || (m.temp_id && s.has(String(m.temp_id)))
+        );
+        if (!alreadyTracked) {
+          matchedMsgsById.set(mKey, m);
+          registerAliases(mKey, [m.id, m.temp_id]);
+        }
       }
     });
+
+    // Dọn trạng thái tìm kiếm cũ trước khi áp dụng kết quả mới
+    timeline.querySelectorAll('.in-chat-search-empty, [data-search-injected="1"]').forEach(el => el.remove());
+    _clearSearchHighlights(timeline);
+
+    const matchedDomRows = [];
+    const matchedDomIdSet = new Set();
+
+    timeline.querySelectorAll('.message-row').forEach(row => {
+      const rowId = row.dataset.msgId ? String(row.dataset.msgId) : '';
+      const rowTempId = row.dataset.tempId ? String(row.dataset.tempId) : '';
+      const isMatch = (rowId && matchedKeySet.has(rowId)) || (rowTempId && matchedKeySet.has(rowTempId));
+
+      if (isMatch) {
+        row.style.display = 'flex';
+        row.style.backgroundColor = '';
+        row.classList.add('search-match-row');
+        row.classList.remove('search-active-row');
+        _highlightKeywordInRow(row, trimmed);
+        matchedDomRows.push(row);
+        if (rowId) matchedDomIdSet.add(rowId);
+        if (rowTempId) matchedDomIdSet.add(rowTempId);
+      } else {
+        row.style.display = 'none';
+        row.style.backgroundColor = '';
+        row.classList.remove('search-match-row', 'search-active-row');
+      }
+    });
+
+    // Fallback quan trọng: nếu server trả kết quả mà DOM chưa có (ví dụ tin cũ hơn lịch sử đã tải hoặc lệch ID),
+    // tự render trực tiếp các tin nhắn khớp vào timeline để KHÔNG BAO GIỜ xảy ra màn hình trống!
+    matchedMsgsById.forEach((msg, idKey) => {
+      const aliases = aliasByMsgKey.get(idKey) || new Set([idKey]);
+      const hasInDom = Array.from(aliases).some(a => matchedDomIdSet.has(a));
+      if (!hasInDom) {
+        const injectedRow = buildMessageRowElement(msg);
+        injectedRow.dataset.searchInjected = '1';
+        injectedRow.style.display = 'flex';
+        injectedRow.classList.add('search-match-row');
+        _highlightKeywordInRow(injectedRow, trimmed);
+        timeline.appendChild(injectedRow);
+        matchedDomRows.push(injectedRow);
+      }
+    });
+
+    // Ẩn tin nhắn hệ thống và chỉ giữ lại các date-divider có tin nhắn khớp hiển thị phía sau
+    timeline.querySelectorAll('.system-message-row').forEach(sys => {
+      sys.style.display = 'none';
+    });
+
+    const visibleDateKeys = new Set(
+      matchedDomRows.map(r => r.dataset.dateKey).filter(Boolean)
+    );
+    timeline.querySelectorAll('.date-divider').forEach(div => {
+      const dk = div.dataset.dateKey || '';
+      div.style.display = (dk && visibleDateKeys.has(dk)) ? 'flex' : 'none';
+    });
+
+    state.inChatSearchMatches = matchedDomRows;
+
+    if (matchedDomRows.length === 0) {
+      if (countSpan) countSpan.innerText = '0 kết quả';
+      if (navControls) navControls.style.display = 'none';
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'in-chat-search-empty';
+      emptyEl.innerHTML = `
+        <div style="font-size:28px;">🔍</div>
+        <div>Không tìm thấy tin nhắn nào chứa <strong>"${escapeHtml(trimmed)}"</strong></div>
+      `;
+      timeline.appendChild(emptyEl);
+      timeline.scrollTop = 0;
+    } else {
+      if (navControls) {
+        navControls.style.display = matchedDomRows.length > 1 ? 'inline-flex' : 'none';
+      }
+      // Mặc định chọn và cuộn tới kết quả mới nhất (cuối danh sách)
+      focusInChatSearchMatch(matchedDomRows.length - 1);
+    }
   } catch (err) {
     console.error("Lỗi tìm kiếm tin nhắn:", err);
   }
@@ -4199,26 +4745,15 @@ function handleWebSocketMessage(data) {
     if (existingIndex !== -1) {
       // Cập nhật ID chính thức từ server, đồng thời cập nhật data-msg-id trong DOM (không render lại toàn bộ)
       const oldId = state.messages[existingIndex].id;
+      const oldTempId = state.messages[existingIndex].temp_id || oldId;
       state.messages[existingIndex].id = newMsg.id;
-      state.messages[existingIndex].temp_id = oldId;
+      state.messages[existingIndex].temp_id = oldTempId;
       if (newMsg.formatted_time) state.messages[existingIndex].formatted_time = newMsg.formatted_time;
       if (newMsg.attachment_url) state.messages[existingIndex].attachment_url = newMsg.attachment_url;
 
-      const oldRow = document.querySelector(`.message-row[data-msg-id="${oldId}"]`);
-      if (oldRow) {
-        oldRow.dataset.msgId = newMsg.id;
-        oldRow.querySelectorAll('.react-btn, .reaction-pill, .msg-action-icon-btn, .msg-more-item').forEach(el => {
-          const onclickAttr = el.getAttribute('onclick');
-          if (onclickAttr && onclickAttr.includes(String(oldId))) {
-            el.setAttribute('onclick', onclickAttr.replaceAll(String(oldId), String(newMsg.id)));
-          }
-        });
-        if (newMsg.attachment_url) {
-          const playBtn = oldRow.querySelector('.audio-play-btn');
-          if (playBtn) {
-            playBtn.setAttribute('onclick', `togglePlayAudio(this, '${newMsg.attachment_url}')`);
-          }
-        }
+      syncOptimisticMessageId(oldTempId, newMsg.id, newMsg);
+      if (String(oldId) !== String(oldTempId)) {
+        syncOptimisticMessageId(oldId, newMsg.id, newMsg);
       }
     } else {
       // 2. Tin nhắn mới từ đối phương hoặc tin nhắn mới chưa có optimistic trong cuộc trò chuyện hiện tại
@@ -6520,9 +7055,14 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btnSearchMessages')?.addEventListener('click', () => {
     const searchBar = document.getElementById('inChatSearchBar');
     if (searchBar) {
-      searchBar.style.display = searchBar.style.display === 'none' ? 'flex' : 'none';
-      if (searchBar.style.display === 'flex') {
+      const willOpen = searchBar.style.display === 'none';
+      searchBar.style.display = willOpen ? 'flex' : 'none';
+      if (willOpen) {
         document.getElementById('inChatSearchInput')?.focus();
+      } else {
+        const inp = document.getElementById('inChatSearchInput');
+        if (inp) inp.value = '';
+        handleInChatSearch('');
       }
     }
   });
@@ -6530,12 +7070,36 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btnCloseSearch')?.addEventListener('click', () => {
     const searchBar = document.getElementById('inChatSearchBar');
     if (searchBar) searchBar.style.display = 'none';
-    document.getElementById('inChatSearchInput').value = '';
+    const inp = document.getElementById('inChatSearchInput');
+    if (inp) inp.value = '';
     handleInChatSearch('');
   });
 
   document.getElementById('inChatSearchInput')?.addEventListener('input', (e) => {
-    handleInChatSearch(e.target.value.trim());
+    const val = e.target.value.trim();
+    if (_inChatSearchTimer) clearTimeout(_inChatSearchTimer);
+    if (!val) {
+      handleInChatSearch('');
+      return;
+    }
+    _inChatSearchTimer = setTimeout(() => handleInChatSearch(val), 120);
+  });
+
+  document.getElementById('inChatSearchInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      navigateInChatSearch(e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Escape') {
+      document.getElementById('btnCloseSearch')?.click();
+    }
+  });
+
+  document.getElementById('btnSearchPrev')?.addEventListener('click', () => navigateInChatSearch(-1));
+  document.getElementById('btnSearchNext')?.addEventListener('click', () => navigateInChatSearch(1));
+
+  // Group Member Search Input inside Create Group Modal
+  document.getElementById('groupMemberSearchInput')?.addEventListener('input', (e) => {
+    handleGroupMemberSearchInput(e.target.value);
   });
 
   // Conversation Info Drawer Toggle
