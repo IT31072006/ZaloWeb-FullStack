@@ -1330,7 +1330,14 @@ class ChatServer:
                         msg_resp = ""
                         if action == "toggle_pin":
                             mem.is_pinned = not mem.is_pinned
-                            mem.pinned_at = datetime.datetime.now() if mem.is_pinned else None
+                            if mem.is_pinned:
+                                try:
+                                    from django.utils import timezone as dj_tz
+                                    mem.pinned_at = dj_tz.now()
+                                except Exception:
+                                    mem.pinned_at = datetime.datetime.now()
+                            else:
+                                mem.pinned_at = None
                             mem.save(update_fields=['is_pinned', 'pinned_at'])
                             msg_resp = "Đã ghim cuộc trò chuyện lên đầu danh sách." if mem.is_pinned else "Đã bỏ ghim cuộc trò chuyện."
                         elif action == "toggle_mute":
@@ -1528,7 +1535,7 @@ class ChatServer:
                         search_q |= models.Q(profile__phone__icontains=digits_only) | models.Q(profile__phone__endswith=suffix) | models.Q(username__iexact=phone_raw)
 
                     raw_matched = list(User.objects.filter(search_q).exclude(id=u_curr.id).select_related('profile')[:50])
-                    query_explicit_clone = any(k in phone_raw.lower() for k in ("sim_user", "testuser", "socket_user", "desktop_user", "testreg"))
+                    query_explicit_clone = any(k in phone_raw.lower() for k in ("sim_user", "testuser", "socket_user", "desktop_user", "testreg")) or (len(digits_only) >= 9)
                     if not query_explicit_clone:
                         matched_users = [
                             tu for tu in raw_matched
@@ -1815,11 +1822,37 @@ class ChatServer:
                         })
                         self._log("FRIEND_REQ", f"'{nickname}' -> '{target_user.username}': Đã chuyển tiếp thông báo kết bạn trực tiếp qua Socket TCP!")
 
-                # D.11 PHẢN HỒI LỜI MỜI KẾT BẠN (ĐỒNG Ý / TỪ CHỐI)
+                # D.11 PHẢN HỒI LỜI MỜI KẾT BẠN (ĐỒNG Ý / TỪ CHỐI / THU HỒI LỜI MỜI ĐÃ GỬI)
                 elif p_type == protocol.MSG_TYPE_FRIEND_RESP:
                     req_id = packet.get("request_id")
                     action = packet.get("action", "accept")
                     u_curr = User.objects.filter(username=nickname).first() if HAS_DJANGO else None
+
+                    if action == 'cancel':
+                        sent_req = FriendRequest.objects.filter(id=req_id, sender=u_curr, status='pending').first() if u_curr else None
+                        if not sent_req:
+                            protocol.send_packet(client_sock, {
+                                "type": protocol.MSG_TYPE_FRIEND_RESP_ACK,
+                                "status": "error",
+                                "message": "Lời mời đã được xử lý hoặc không tồn tại."
+                            })
+                            continue
+                        receiver_username = sent_req.receiver.username
+                        sent_req.delete()
+                        protocol.send_packet(client_sock, {
+                            "type": protocol.MSG_TYPE_FRIEND_RESP_ACK,
+                            "status": "success",
+                            "message": "Đã thu hồi lời mời kết bạn."
+                        })
+                        with self.lock:
+                            r_sock = self.clients_by_name.get(receiver_username)
+                        if r_sock:
+                            protocol.send_packet(r_sock, {
+                                "type": "friend_request_cancelled",
+                                "request_id": req_id
+                            })
+                        continue
+
                     req = FriendRequest.objects.filter(id=req_id, receiver=u_curr, status='pending').first() if u_curr else None
 
                     if not req:
@@ -1843,12 +1876,15 @@ class ChatServer:
                             ConversationMember.objects.create(conversation=c_obj, user=sender_user)
 
                         curr_disp = u_curr.profile.get_display_name() if hasattr(u_curr, 'profile') else u_curr.username
+                        conv_for_curr = self.serialize_conversation(c_obj, u_curr)
+                        conv_for_sender = self.serialize_conversation(c_obj, sender_user)
 
                         protocol.send_packet(client_sock, {
                             "type": protocol.MSG_TYPE_FRIEND_RESP_ACK,
                             "status": "success",
                             "message": "Đã đồng ý lời mời kết bạn!",
-                            "conversation_id": c_obj.id
+                            "conversation_id": c_obj.id,
+                            "conversation": conv_for_curr,
                         })
 
                         with self.lock:
@@ -1858,8 +1894,9 @@ class ChatServer:
                                 "type": "friend_request_accepted",
                                 "data": {
                                     "display_name": curr_disp,
-                                    "conversation_id": c_obj.id
-                                }
+                                    "conversation_id": c_obj.id,
+                                },
+                                "conversation": conv_for_sender,
                             })
                     else:
                         req.status = 'rejected'
@@ -1875,6 +1912,8 @@ class ChatServer:
                     u_curr = User.objects.filter(username=nickname).first() if HAS_DJANGO else None
                     contacts_list = []
                     incoming_reqs = []
+                    sent_reqs = []
+                    groups_list = []
                     if u_curr:
                         friend_ids = Friendship.get_friend_ids(u_curr)
                         for f_user in User.objects.filter(id__in=friend_ids).select_related('profile'):
@@ -1891,22 +1930,47 @@ class ChatServer:
                                 "is_online": f_online,
                             })
 
-                        for r in FriendRequest.objects.filter(receiver=u_curr, status='pending').select_related('sender__profile'):
+                        for r in FriendRequest.objects.filter(receiver=u_curr, status='pending').select_related('sender__profile').order_by('-created_at'):
                             sp = getattr(r.sender, 'profile', None)
+                            av_url = sp.get_avatar_url() if sp else ""
                             incoming_reqs.append({
                                 "id": r.id,
                                 "sender_id": r.sender_id,
                                 "username": r.sender.username,
                                 "display_name": sp.get_display_name() if sp else r.sender.username,
-                                "avatar_url": sp.get_avatar_url() if sp else "",
+                                "avatar_url": av_url,
+                                "sender_avatar": av_url,
                                 "phone": sp.phone if sp else "",
                                 "created_at": r.created_at.strftime("%H:%M %d/%m/%Y")
+                            })
+
+                        for r in FriendRequest.objects.filter(sender=u_curr, status='pending').select_related('receiver__profile').order_by('-created_at'):
+                            rp = getattr(r.receiver, 'profile', None)
+                            av_url = rp.get_avatar_url() if rp else ""
+                            sent_reqs.append({
+                                "id": r.id,
+                                "receiver_id": r.receiver_id,
+                                "username": r.receiver.username,
+                                "display_name": rp.get_display_name() if rp else r.receiver.username,
+                                "avatar_url": av_url,
+                                "phone": rp.phone if rp else "",
+                                "created_at": r.created_at.strftime("%H:%M %d/%m/%Y")
+                            })
+
+                        for g in Conversation.objects.filter(is_group=True, memberships__user=u_curr).distinct().order_by('-updated_at'):
+                            groups_list.append({
+                                "id": g.id,
+                                "name": g.get_title_for_user(u_curr),
+                                "avatar_url": g.get_avatar_for_user(u_curr),
+                                "member_count": g.get_member_count(),
                             })
 
                     protocol.send_packet(client_sock, {
                         "type": protocol.MSG_TYPE_CONTACTS_ACK,
                         "contacts": contacts_list,
                         "friend_requests": incoming_reqs,
+                        "sent_requests": sent_reqs,
+                        "groups": groups_list,
                         "timestamp": self.get_timestamp(),
                     })
 

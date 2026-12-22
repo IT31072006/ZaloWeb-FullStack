@@ -23,6 +23,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -439,9 +440,10 @@ MAP_PREVIEW_LOCK = threading.Lock()
 
 
 def _fetch_map_tile(z: int, x: int, y: int) -> bytes | None:
+    # Ưu tiên Carto Voyager (phong cách sạch, hiện đại giống Google Maps/Zalo), dự phòng OpenStreetMap Mapnik
     urls = [
-        f"https://tile.openstreetmap.org/{z}/{x}/{y}.png",
         f"https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
+        f"https://tile.openstreetmap.org/{z}/{x}/{y}.png",
     ]
     headers = {"User-Agent": "VKU-NetChat-Desktop/1.0 (https://vku.udn.vn)"}
     for u in urls:
@@ -457,8 +459,8 @@ def _fetch_map_tile(z: int, x: int, y: int) -> bytes | None:
     return None
 
 
-def render_map_preview_png(lat: float, lng: float, zoom: int = 16, width: int = 340, height: int = 180) -> bytes:
-    """Ghép ảnh bản đồ OpenStreetMap/Carto chính xác theo tọa độ (lat, lng) kèm ghim đỏ ở tâm."""
+def render_map_preview_png(lat: float, lng: float, zoom: int = 16, width: int = 360, height: int = 190) -> bytes:
+    """Ghép ảnh bản đồ Carto/OpenStreetMap sắc nét kèm marker GPS khử răng cưa 4x (phong cách Zalo/Messenger)."""
     lat = max(-85.0, min(85.0, float(lat)))
     lng = max(-180.0, min(180.0, float(lng)))
     zoom = max(3, min(18, int(zoom)))
@@ -480,7 +482,7 @@ def render_map_preview_png(lat: float, lng: float, zoom: int = 16, width: int = 
     py_in_tile = (fy - cy_tile) * 256.0
 
     grid_coords = [(cx_tile + dx, cy_tile + dy, dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
-    canvas = Image.new("RGB", (768, 768), (229, 236, 246))
+    canvas = Image.new("RGB", (768, 768), (233, 238, 245))
     got_any_tile = False
 
     def _job(item):
@@ -504,25 +506,47 @@ def render_map_preview_png(lat: float, lng: float, zoom: int = 16, width: int = 
     center_y = 256.0 + py_in_tile
     left = int(round(center_x - width / 2.0))
     top = int(round(center_y - height / 2.0))
-    cropped = canvas.crop((left, top, left + width, top + height))
+    cropped = canvas.crop((left, top, left + width, top + height)).convert("RGBA")
 
-    draw = ImageDraw.Draw(cropped)
     if not got_any_tile:
-        # Lưới bản đồ dự phòng khi mất mạng Internet
+        draw_bg = ImageDraw.Draw(cropped)
         for gx in range(0, width, 32):
-            draw.line([(gx, 0), (gx, height)], fill=(208, 220, 235), width=1)
+            draw_bg.line([(gx, 0), (gx, height)], fill=(212, 222, 235, 255), width=1)
         for gy in range(0, height, 32):
-            draw.line([(0, gy), (width, gy)], fill=(208, 220, 235), width=1)
+            draw_bg.line([(0, gy), (width, gy)], fill=(212, 222, 235, 255), width=1)
 
-    # Vẽ ghim đỏ vị trí chính xác ở tâm ảnh
-    mx, my = width // 2, height // 2
-    draw.ellipse((mx - 10, my - 3, mx + 10, my + 5), fill=(40, 40, 40))
-    draw.polygon([(mx, my + 1), (mx - 10, my - 15), (mx + 10, my - 15)], fill=(220, 38, 38))
-    draw.ellipse((mx - 11, my - 29, mx + 11, my - 7), fill=(239, 68, 68), outline=(255, 255, 255), width=2)
-    draw.ellipse((mx - 4, my - 22, mx + 4, my - 14), fill=(255, 255, 255))
+    # Vẽ marker GPS khử răng cưa 4x (vòng bán kính xanh trong suốt + bóng mềm + ghim đỏ mảnh kiểu Google Maps/Zalo)
+    scale = 4
+    pin_size = 96
+    overlay = Image.new("RGBA", (pin_size * scale, pin_size * scale), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    cx = (pin_size * scale) // 2
+    cy = (pin_size * scale) // 2 + 24  # điểm chạm mặt đất
+
+    # 1. Vòng tỏa xanh định vị GPS mềm mại
+    od.ellipse((cx - 88, cy - 88, cx + 88, cy + 88), fill=(0, 104, 255, 34), outline=(0, 104, 255, 72), width=3)
+    # 2. Bóng đổ mềm ngay chân ghim
+    od.ellipse((cx - 26, cy - 10, cx + 26, cy + 12), fill=(15, 23, 42, 62))
+    # 3. Thân ghim giọt nước (màu đỏ Google Maps #EA4335 với viền trắng sắc nét)
+    head_y = cy - 66
+    r = 36
+    # Viền trắng ngoài
+    od.polygon([(cx, cy + 4), (cx - r + 1, head_y + 14), (cx + r - 1, head_y + 14)], fill=(255, 255, 255, 255))
+    od.ellipse((cx - r - 4, head_y - r - 4, cx + r + 4, head_y + r + 4), fill=(255, 255, 255, 255))
+    # Lõi đỏ mịn
+    od.polygon([(cx, cy - 2), (cx - r + 5, head_y + 12), (cx + r - 5, head_y + 12)], fill=(234, 67, 53, 255))
+    od.ellipse((cx - r, head_y - r, cx + r, head_y + r), fill=(234, 67, 53, 255))
+    # Chấm tròn đậm ở giữa giống Google Maps
+    od.ellipse((cx - 13, head_y - 13, cx + 13, head_y + 13), fill=(179, 20, 18, 255))
+    od.ellipse((cx - 8, head_y - 8, cx + 8, head_y + 8), fill=(255, 255, 255, 255))
+
+    pin_img = overlay.resize((pin_size, pin_size), Image.Resampling.LANCZOS)
+    px = width // 2 - pin_size // 2
+    py = height // 2 - pin_size // 2 - 6
+    cropped.alpha_composite(pin_img, (px, py))
 
     bio = io.BytesIO()
-    cropped.save(bio, format="PNG", optimize=True)
+    cropped.convert("RGB").save(bio, format="PNG", optimize=True)
     png_bytes = bio.getvalue()
     if got_any_tile:
         with MAP_PREVIEW_LOCK:
@@ -569,6 +593,8 @@ class ZaloTCPClient:
         self.messages_cache = {}  # {conv_id: [messages]}
         self.saved_credentials: tuple[str, str] | None = None
         self.should_stop = False
+        self.ui_window = None
+        self.profile_num = "1"
         self.is_reconnecting = False
         self.last_pong_time = time.time()
         self.heartbeat_started = False
@@ -584,6 +610,16 @@ class ZaloTCPClient:
         self.local_ws_clients = set()
         self.ws_lock = threading.Lock()
 
+    def update_window_title(self):
+        """Cập nhật tiêu đề cửa sổ PyWebView theo đúng Server IP:Port thực tế đang kết nối."""
+        if self.ui_window is not None:
+            try:
+                self.ui_window.set_title(
+                    f"VKU NetChat Desktop - TCP Socket :{self.server_port} ({self.server_host}) [Profile {self.profile_num}]"
+                )
+            except Exception:
+                pass
+
     def connect(self) -> bool:
         """Mở kết nối TCP Socket tới Server trên cổng 5555."""
         try:
@@ -595,6 +631,7 @@ class ZaloTCPClient:
             self.tcp_sock = sock
             self.is_connected = True
             self.is_reconnecting = False
+            self.update_window_title()
             print(f"✅ Đã kết nối thành công tới TCP Socket Server ({self.server_host}:{self.server_port})!")
 
             # Luồng nhận gói tin TCP ngầm gắn riêng với socket này (tránh luồng cũ tắt nhầm socket mới)
@@ -731,8 +768,10 @@ class ZaloTCPClient:
     def _auto_reconnect_loop(self):
         """Cơ chế Tự động kết nối lại (Auto-Reconnect) khi rớt mạng hoặc khởi động lại Server."""
         self._broadcast_to_ui({
-            "type": "system_warning",
-            "message": "⚠️ Đã mất kết nối tới máy chủ Socket :5555. Đang tự động kết nối lại..."
+            "type": "tcp_status",
+            "connected": False,
+            "host": self.server_host,
+            "port": self.server_port,
         })
         attempts = 0
         while not self.is_connected and not self.should_stop:
@@ -747,6 +786,7 @@ class ZaloTCPClient:
                 self.tcp_sock = s
                 self.is_connected = True
                 self.is_reconnecting = False
+                self.update_window_title()
                 print(f"✅ [Tầng Mạng] Đã kết nối lại TCP Socket Server thành công!")
 
                 # Khởi động lại luồng nhận gắn đúng socket mới
@@ -761,8 +801,10 @@ class ZaloTCPClient:
                         print(f"✅ [Tầng Mạng] Đã tự động tái xác thực người dùng '{u}' qua TCP Socket!")
 
                 self._broadcast_to_ui({
-                    "type": "system_warning",
-                    "message": "✅ Đã khôi phục kết nối thành công tới máy chủ Socket!"
+                    "type": "tcp_status",
+                    "connected": True,
+                    "host": self.server_host,
+                    "port": self.server_port,
                 })
                 break
             except Exception:
@@ -993,7 +1035,10 @@ class ZaloTCPClient:
                     })
 
                 # 8.1 Gói tin sự kiện Lời mời kết bạn thời gian thực
-                elif p_type in ("friend_request_received", "friend_request_accepted"):
+                elif p_type in ("friend_request_received", "friend_request_accepted", "friend_request_cancelled"):
+                    new_conv = packet.get("conversation")
+                    if new_conv and not any(c.get("id") == new_conv.get("id") for c in self.conversations):
+                        self.conversations.insert(0, new_conv)
                     self._broadcast_to_ui(packet)
 
                 # 8.2 Gói tin cập nhật thông tin người dùng / ảnh đại diện từ máy khác
@@ -1124,6 +1169,12 @@ class ZaloTCPClient:
         if self.tcp_sock is my_sock:
             self.is_connected = False
             print("[!] Đã ngắt kết nối với TCP Socket Server.")
+            self._broadcast_to_ui({
+                "type": "tcp_status",
+                "connected": False,
+                "host": self.server_host,
+                "port": self.server_port,
+            })
             if not self.should_stop and not self.is_reconnecting and self.current_user:
                 self.is_reconnecting = True
                 threading.Thread(target=self._auto_reconnect_loop, daemon=True).start()
@@ -1389,12 +1440,31 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json(reqs)
             return
 
-        # 9. API Danh bạ bạn bè
+        # 9. API Danh bạ bạn bè + Lời mời kết bạn + Nhóm đã tham gia
         elif path in ("/api/contacts/", "/api/friends/"):
             pkt = {"type": protocol.MSG_TYPE_LOAD_CONTACTS}
             ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_CONTACTS_ACK, timeout=4.0)
             contacts = ack.get("contacts", []) if ack else self.client_bridge.contacts
-            self.send_json(contacts)
+            friend_requests = ack.get("friend_requests", []) if ack else []
+            sent_requests = ack.get("sent_requests", []) if ack else []
+            groups = ack.get("groups", []) if ack else [
+                {
+                    "id": c.get("id"),
+                    "name": c.get("title") or c.get("name") or "Nhóm chat",
+                    "avatar_url": c.get("avatar_url", ""),
+                    "member_count": c.get("member_count", 0),
+                }
+                for c in self.client_bridge.conversations
+                if c.get("is_group")
+            ]
+            if ack:
+                self.client_bridge.contacts = contacts
+            self.send_json({
+                "contacts": contacts,
+                "friend_requests": friend_requests,
+                "sent_requests": sent_requests,
+                "groups": groups,
+            })
             return
 
         # 10. API Mở Cloud của tôi (My Cloud Storage qua Socket TCP)
@@ -1456,6 +1526,19 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(png_bytes)
             except Exception as ex:
                 self.send_error(500, f"Map preview error: {ex}")
+            return
+
+        # 15. API Kiểm tra kết nối nhanh tới Máy chủ TCP (cho màn hình Đăng nhập)
+        elif path == "/api/check_tcp/":
+            t_host = query.get("host", [DEFAULT_SERVER_HOST])[0].strip() or DEFAULT_SERVER_HOST
+            try:
+                t_port = int(query.get("port", [str(DEFAULT_SERVER_PORT)])[0])
+            except Exception:
+                t_port = DEFAULT_SERVER_PORT
+            t0 = time.time()
+            ok = is_port_open(t_host, t_port, timeout=1.5)
+            ms = int(round((time.time() - t0) * 1000))
+            self.send_json({"ok": ok, "host": t_host, "port": t_port, "ms": ms})
             return
 
         # Fallback file không tìm thấy
@@ -1868,6 +1951,9 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             }
             ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_FRIEND_RESP_ACK, timeout=5.0)
             if ack:
+                new_conv = ack.get("conversation")
+                if new_conv and not any(c.get("id") == new_conv.get("id") for c in self.client_bridge.conversations):
+                    self.client_bridge.conversations.insert(0, new_conv)
                 self.send_json(ack)
             else:
                 self.send_json({"status": "error", "message": "Máy chủ TCP không phản hồi"}, status=500)
@@ -2185,6 +2271,25 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"status": "OK"})
             return
 
+        # 24. API Yêu cầu thử kết nối lại TCP Server ngay lập tức
+        elif path == "/api/reconnect_tcp/":
+            ok = self.client_bridge.ensure_connected()
+            if ok and self.client_bridge.saved_credentials:
+                u, p = self.client_bridge.saved_credentials
+                self.client_bridge.send_and_wait(
+                    {"type": protocol.MSG_TYPE_LOGIN, "username": u, "password": p},
+                    protocol.MSG_TYPE_LOGIN_ACK,
+                    timeout=4.0,
+                )
+            self.client_bridge._broadcast_to_ui({
+                "type": "tcp_status",
+                "connected": ok,
+                "host": self.client_bridge.server_host,
+                "port": self.client_bridge.server_port,
+            })
+            self.send_json({"ok": ok})
+            return
+
         self.send_json({"status": "OK"})
 
     def parse_form_data(self):
@@ -2252,10 +2357,9 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         content = content.replace("\" %}", "")
         content = content.replace("{% csrf_token %}", "<input type='hidden' name='csrfmiddlewaretoken' value='tcp_client_token'>")
 
-        # Chống cache cũ trong PyWebView storage_path: tự động gắn tham số phiên bản động cho zalo.js và zalo.css
+        # Chống cache cũ trong PyWebView storage_path: tự động gắn tham số phiên bản động cho MỌI file .js / .css
         cache_ver = str(int(time.time()))
-        content = content.replace("?v=20261020_v7", f"?v={cache_ver}")
-        content = content.replace("/static/css/zalo.css\"", f"/static/css/zalo.css?v={cache_ver}\"")
+        content = re.sub(r'(/static/[^"\']+\.(?:js|css))(\?v=[^"\']*)?', rf'\1?v={cache_ver}', content)
 
         # Tiêm cổng WebSocket nội bộ & cấu hình máy chủ mặc định vào trang
         s_host = self.client_bridge.server_host if self.client_bridge else DEFAULT_SERVER_HOST
@@ -2492,7 +2596,7 @@ def main():
 
             print("[*] Đang mở cửa sổ ứng dụng Desktop độc lập bằng PyWebView...")
             window = webview.create_window(
-                title=f"VKU NetChat Desktop - TCP Socket :5555 ({server_host}) [Profile {profile_num}]",
+                title=f"VKU NetChat Desktop - TCP Socket :{server_port} ({server_host}) [Profile {profile_num}]",
                 url=target_url,
                 width=1260,
                 height=840,
@@ -2502,6 +2606,8 @@ def main():
                 resizable=True,
                 text_select=True,
             )
+            bridge.ui_window = window
+            bridge.profile_num = profile_num
             window.events.before_show += lambda: _attach_gtk_webview_permissions(window)
             webview.start(
                 func=_configure_pywebview_runtime,

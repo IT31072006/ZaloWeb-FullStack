@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-server_gui.py - Giao diện Đồ họa Quản trị Máy chủ Zalo Chat (Server GUI).
+server_gui.py - Giao diện Đồ họa Quản trị Máy chủ VKU NetChat (Server GUI).
 Đồ án môn Lập trình Mạng (LTM) - SV: Phạm Huỳnh Quân (24IT220) & Lê Phú Bảo (24IT018).
 
 Tính năng:
-1. Quản lý toàn diện TCP Socket Server (:5555) và Web/WebRTC ASGI Daphne (:8000).
+1. Quản lý toàn diện TCP Socket Server (:5555) & Báo hiệu Cuộc gọi.
 2. Điều khiển Khởi động (Start) / Dừng (Stop) máy chủ trực quan chỉ với 1 chạm.
 3. Theo dõi danh sách Client đang kết nối thời gian thực (IP, Port, Nickname, Uptime).
 4. Tính năng Kick client vi phạm hoặc ngắt kết nối an toàn.
 5. Phát thông báo khẩn từ Máy chủ (Broadcast System Message) tới toàn bộ Client.
-6. Màn hình Live Log hiển thị phân màu trực quan mọi sự kiện mạng (Connect, Chat, Call, File).
-7. Phím tắt mở nhanh Zalo Web, Trang Quản trị Django Admin, và Client Chat Desktop.
+6. Màn hình Giám sát tin nhắn trực tiếp & Nhật ký Live Log phân màu mọi sự kiện mạng.
+7. Phím tắt sao chép IP LAN 1 chạm và mở nhanh VKU NetChat Desktop Client (PyWebView).
 """
 
 import datetime
@@ -180,10 +180,11 @@ class ServerMainWindow(QMainWindow):
 
         layout.addStretch()
 
-        # Thẻ 0: IP LAN Máy Chủ
+        # Thẻ 0: IP LAN Máy Chủ + Nút sao chép nhanh 1 chạm
         self.lan_ip = get_lan_ip()
         self.card_ip = self.create_metric_card(
-            "IP MÁY CHỦ (LAN)", self.lan_ip, "Cổng TCP: 5555", "#eff6ff", "#1d4ed8"
+            "IP MÁY CHỦ (LAN)", self.lan_ip, "Cổng TCP: 5555", "#eff6ff", "#1d4ed8",
+            copy_value=self.lan_ip
         )
         layout.addWidget(self.card_ip)
 
@@ -208,10 +209,10 @@ class ServerMainWindow(QMainWindow):
 
         return widget
 
-    def create_metric_card(self, title: str, val: str, sub: str, bg: str, fg: str) -> QFrame:
+    def create_metric_card(self, title: str, val: str, sub: str, bg: str, fg: str, copy_value: str | None = None) -> QFrame:
         card = QFrame()
         card.setObjectName("metricCard")
-        card.setMinimumSize(175, 78)
+        card.setMinimumSize(185 if copy_value else 175, 78)
         card.setMaximumHeight(84)
         card.setStyleSheet(f"""
             QFrame#metricCard {{
@@ -224,14 +225,32 @@ class ServerMainWindow(QMainWindow):
         vbox.setContentsMargins(12, 8, 12, 8)
         vbox.setSpacing(2)
 
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
         lbl_t = QLabel(title)
         lbl_t.setStyleSheet("font-size: 11px; font-weight: bold; color: #64748b; background: transparent; border: none;")
+        top_row.addWidget(lbl_t)
+        top_row.addStretch()
+        if copy_value:
+            btn_copy = QPushButton("Copy")
+            btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_copy.setStyleSheet(
+                "font-size: 10px; font-weight: 700; color: #1d4ed8; background: #dbeafe;"
+                "border: 1px solid #93c5fd; border-radius: 5px; padding: 1px 7px;"
+            )
+            def _do_copy():
+                QApplication.clipboard().setText(copy_value)
+                btn_copy.setText("Đã copy ✓")
+                QTimer.singleShot(1600, lambda: btn_copy.setText("Copy"))
+            btn_copy.clicked.connect(_do_copy)
+            top_row.addWidget(btn_copy)
+
         lbl_v = QLabel(val)
         lbl_v.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {fg}; background: transparent; border: none;")
         lbl_s = QLabel(sub)
         lbl_s.setStyleSheet("font-size: 11px; color: #64748b; background: transparent; border: none;")
 
-        vbox.addWidget(lbl_t)
+        vbox.addLayout(top_row)
         vbox.addWidget(lbl_v)
         vbox.addWidget(lbl_s)
         card.lbl_val = lbl_v
@@ -450,6 +469,11 @@ class ServerMainWindow(QMainWindow):
 
         layout.addStretch()
 
+        self.total_messages_count = 0
+        self.lbl_msg_counter = QLabel("Tin nhắn đã xử lý: 0")
+        self.lbl_msg_counter.setStyleSheet("color: #0369a1; font-size: 12px; font-weight: 600; margin-right: 16px;")
+        layout.addWidget(self.lbl_msg_counter)
+
         self.lbl_uptime = QLabel("⏱️ Thời gian hoạt động: 00:00:00")
         self.lbl_uptime.setStyleSheet("color: #64748b; font-size: 12px; font-weight: 500;")
         layout.addWidget(self.lbl_uptime)
@@ -626,14 +650,6 @@ class ServerMainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Lỗi", f"Không thể mở Client: {e}")
 
-    def launch_pyqt_client(self):
-        """Mở cửa sổ Client PyQt6 thuần."""
-        try:
-            subprocess.Popen([sys.executable, "client_gui.py"])
-            self.add_log_entry("CLIENT", "Đã khởi chạy 1 cửa sổ Client PyQt6.")
-        except Exception as e:
-            QMessageBox.critical(self, "Lỗi", f"Không thể mở Client PyQt6: {e}")
-
     # ==========================================================================
     # QUẢN LÝ LOG VÀ HIỂN THỊ
     # ==========================================================================
@@ -696,6 +712,9 @@ class ServerMainWindow(QMainWindow):
 
     def on_receive_chat_message(self, chat_info: dict):
         """Tiếp nhận tin nhắn mới từ Socket để hiển thị trên bảng Giám sát vi phạm."""
+        self.total_messages_count = getattr(self, "total_messages_count", 0) + 1
+        if hasattr(self, "lbl_msg_counter"):
+            self.lbl_msg_counter.setText(f"Tin nhắn đã xử lý: {self.total_messages_count}")
         self.chat_messages_history.append(chat_info)
         if len(self.chat_messages_history) > 500:
             self.chat_messages_history.pop(0)
@@ -1113,6 +1132,25 @@ class ServerMainWindow(QMainWindow):
                 background: #475569;
                 min-height: 20px;
                 border-radius: 5px;
+            }
+            QMessageBox, QDialog {
+                background-color: #ffffff;
+                color: #0f172a;
+            }
+            QMessageBox QLabel {
+                color: #0f172a;
+                font-size: 13px;
+            }
+            QMessageBox QPushButton {
+                background-color: #f1f5f9;
+                color: #0f172a;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                padding: 5px 14px;
+                font-weight: 600;
+            }
+            QMessageBox QPushButton:hover {
+                background-color: #e2e8f0;
             }
         """)
 

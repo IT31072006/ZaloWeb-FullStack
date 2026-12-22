@@ -4700,19 +4700,302 @@ body.dark-theme .packet-log-table td {
   color: #ffffff;
 }
 .msg-location-card {
-  width: 290px;
+  width: 280px;
   max-width: 100%;
-  border-radius: 10px;
+  border-radius: 12px;
   overflow: hidden;
   background: #ffffff;
-  box-shadow: 0 2px 10px rgba(0,0,0,0.12);
-  color: #1e293b;
-  border: 1px solid #e2e8f0;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.10);
+  color: #111827;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  margin: -4px -6px;
 }
-body.dark-theme .msg-location-card {
+.loc-card-map-link {
+  display: block;
+  height: 152px;
+  position: relative;
+  background: #e9eef5;
+  overflow: hidden;
+  text-decoration: none;
+}
+.loc-card-map-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.2s ease;
+}
+.loc-card-map-link:hover .loc-card-map-img {
+  transform: scale(1.03);
+}
+.loc-card-open-pill {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #1e293b;
+  font-size: 11px;
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.16);
+  backdrop-filter: blur(4px);
+}
+.loc-card-info {
+  padding: 10px 12px 9px;
+  background: #ffffff;
+}
+.loc-card-title {
+  font-weight: 600;
+  font-size: 13.5px;
+  color: #111827;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.loc-card-coords {
+  font-size: 11.5px;
+  color: #64748b;
+  margin-top: 2px;
+}
+.loc-card-actions {
+  display: flex;
+  align-items: center;
+  border-top: 1px solid #f1f5f9;
+  background: #ffffff;
+}
+.loc-card-action-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 9px 8px;
+  background: transparent;
+  border: none;
+  text-decoration: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #475569;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.loc-card-action-btn.primary {
+  color: #0068ff;
+}
+.loc-card-action-btn:hover {
+  background: #f8fafc;
+}
+.loc-card-action-sep {
+  width: 1px;
+  height: 20px;
+  background: #e2e8f0;
+  flex-shrink: 0;
+}
+body.dark-theme .msg-location-card,
+body.dark-theme .loc-card-info,
+body.dark-theme .loc-card-actions {
   background: #1e293b;
   color: #f1f5f9;
   border-color: #334155;
+}
+body.dark-theme .loc-card-title {
+  color: #f8fafc;
+}
+body.dark-theme .loc-card-coords {
+  color: #94a3b8;
+}
+body.dark-theme .loc-card-action-btn {
+  color: #cbd5e1;
+}
+body.dark-theme .loc-card-action-btn.primary {
+  color: #60a5fa;
+}
+body.dark-theme .loc-card-action-btn:hover {
+  background: #283548;
+}
+body.dark-theme .loc-card-action-sep {
+  background: #334155;
+}
+body.dark-theme .loc-card-open-pill {
+  background: rgba(15, 23, 42, 0.85);
+  color: #f8fafc;
+}
+
+/* Reconnect Banner */
+.tcp-reconnect-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 7px 14px;
+  background: #fef3c7;
+  color: #92400e;
+  border-bottom: 1px solid #fde68a;
+  font-size: 12.5px;
+  font-weight: 600;
+  z-index: 30;
+}
+.tcp-reconnect-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex-shrink: 0;
+}
+.tcp-reconnect-retry-btn {
+  background: #ffffff;
+  color: #b45309;
+  border: 1px solid #fcd34d;
+  border-radius: 6px;
+  padding: 2px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tcp-reconnect-retry-btn:hover {
+  background: #fffbeb;
+}
+body.dark-theme .tcp-reconnect-banner {
+  background: #451a03;
+  color: #fde68a;
+  border-bottom-color: #78350f;
+}
+body.dark-theme .tcp-reconnect-retry-btn {
+  background: #78350f;
+  color: #fef3c7;
+  border-color: #92400e;
+}
+
+/* Attachment Preview Bar (Light + Dark Mode) */
+.chat-attachment-preview-bar {
+  padding: 8px 14px;
+  background: #f0f7ff;
+  border-top: 1px solid #d0e4ff;
+  align-items: center;
+  justify-content: space-between;
+}
+.attach-preview-thumb {
+  width: 42px;
+  height: 42px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid #b8d5ff;
+}
+.attach-preview-video {
+  width: 56px;
+  height: 42px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid #b8d5ff;
+  display: none;
+}
+.attach-preview-name {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: #0052cc;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attach-preview-size {
+  font-size: 11px;
+  color: var(--zalo-text-muted);
+}
+.attach-cancel-btn {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  font-size: 22px;
+  line-height: 1;
+  color: var(--zalo-text-muted);
+  padding: 0 6px;
+}
+body.dark-theme .chat-attachment-preview-bar {
+  background: #172554;
+  border-top-color: #1e3a8a;
+}
+body.dark-theme .attach-preview-name {
+  color: #93c5fd;
+}
+
+/* Location Modal (Light + Dark Mode) */
+.loc-modal-body {
+  padding: 16px 20px;
+}
+.loc-modal-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--zalo-text-main);
+  display: block;
+  margin-bottom: 6px;
+}
+.loc-modal-hint {
+  font-size: 12px;
+  color: var(--zalo-text-muted);
+}
+.loc-modal-map-box {
+  border: 1px solid var(--zalo-border-light);
+  border-radius: 10px;
+  overflow: hidden;
+  position: relative;
+  height: 180px;
+  background: #e5ecf6;
+}
+body.dark-theme .loc-modal-map-box {
+  background: #1e293b;
+}
+
+/* Voice Note Live Progress Bar */
+.audio-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1;
+  min-width: 115px;
+}
+.audio-progress-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.14);
+  overflow: hidden;
+}
+.audio-progress-fill {
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: #0068ff;
+  transition: width 0.12s linear;
+}
+body.dark-theme .audio-progress-track {
+  background: rgba(255, 255, 255, 0.2);
+}
+body.dark-theme .audio-progress-fill {
+  background: #60a5fa;
+}
+
+/* Custom In-App Confirm / Prompt Dialog */
+.app-dialog-message {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--zalo-text-main);
+}
+.btn-primary.btn-danger {
+  background: #ef4444 !important;
+  border-color: #dc2626 !important;
+  color: #ffffff !important;
+}
+.btn-primary.btn-danger:hover {
+  background: #dc2626 !important;
 }
 body.dark-theme .loc-chip {
   background: #1e293b;

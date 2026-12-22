@@ -261,6 +261,7 @@ async function checkCurrentUser() {
       state.currentUser = data.user;
       updateUserUI();
       await loadConversations();
+      refreshFriendRequestsBadge();
     } else {
       // Nếu chưa đăng nhập, chuyển hướng sang màn hình đăng nhập
       window.location.href = '/auth/';
@@ -655,6 +656,7 @@ function renderConversationsList() {
 
     const item = document.createElement('div');
     item.className = `conversation-item ${isActive ? 'active' : ''} ${isPinned ? 'is-pinned' : ''}`;
+    item.dataset.convId = String(conv.id);
     item.onclick = () => selectConversation(conv.id);
 
     const convTitle = conv.title || conv.name || 'Hội thoại';
@@ -1315,18 +1317,23 @@ function buildMessageRowElement(msg) {
     `;
   } else if (isAudioMsg) {
     const audioUrl = msg.attachment_url || '';
-    const durLabel = escapeHtml(msg.formatted_duration || 'Thoại');
+    const durLabel = escapeHtml(msg.formatted_duration || '00:00');
     bodyHtml = `
       <div class="msg-audio-card">
         <button class="audio-play-btn" onclick="togglePlayAudio(this, '${audioUrl}')">▶</button>
-        <div class="audio-waveform-canvas">
-          <div class="wave-bar"></div>
-          <div class="wave-bar" style="height:14px;"></div>
-          <div class="wave-bar" style="height:10px;"></div>
-          <div class="wave-bar" style="height:18px;"></div>
-          <div class="wave-bar" style="height:12px;"></div>
-          <div class="wave-bar" style="height:16px;"></div>
-          <div class="wave-bar" style="height:8px;"></div>
+        <div class="audio-progress-wrap">
+          <div class="audio-waveform-canvas">
+            <div class="wave-bar"></div>
+            <div class="wave-bar" style="height:14px;"></div>
+            <div class="wave-bar" style="height:10px;"></div>
+            <div class="wave-bar" style="height:18px;"></div>
+            <div class="wave-bar" style="height:12px;"></div>
+            <div class="wave-bar" style="height:16px;"></div>
+            <div class="wave-bar" style="height:8px;"></div>
+          </div>
+          <div class="audio-progress-track">
+            <div class="audio-progress-fill"></div>
+          </div>
         </div>
         <span class="audio-duration-label">${durLabel}</span>
       </div>
@@ -1393,37 +1400,34 @@ function buildMessageRowElement(msg) {
     }
     if (!lat) lat = 15.9753;
     if (!lng) lng = 108.2524;
-    const mapPreviewUrl = `/api/map_preview/?lat=${parseFloat(lat).toFixed(6)}&lng=${parseFloat(lng).toFixed(6)}&z=16&w=340&h=160`;
+    const mapPreviewUrl = `/api/map_preview/?lat=${parseFloat(lat).toFixed(6)}&lng=${parseFloat(lng).toFixed(6)}&z=16&w=360&h=185`;
     const gmapsUrl = `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
     const gmapsDirUrl = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`;
+    const coordsShort = `${parseFloat(lat).toFixed(5)}, ${parseFloat(lng).toFixed(5)}`;
     const coordsStr = `${parseFloat(lat).toFixed(6)}, ${parseFloat(lng).toFixed(6)}`;
 
     bodyHtml = `
       <div class="msg-location-card">
-        <div style="padding:10px 12px; background:#f4f7fb; border-bottom:1px solid #e1e7ee; display:flex; align-items:flex-start; gap:8px;">
-          <div style="font-size:20px; line-height:1; flex-shrink:0;">📍</div>
-          <div style="flex:1; min-width:0;">
-            <div style="font-weight:700; font-size:13.5px; color:#0b3c6d; line-height:1.3; word-break:break-word;">
-              ${escapeHtml(locAddress)}
-            </div>
-            <div style="font-size:11px; color:#6b7280; margin-top:2px; font-family:monospace;">
-              Tọa độ: ${coordsStr}
-            </div>
-          </div>
-        </div>
-        <a href="${gmapsUrl}" target="_blank" rel="noopener noreferrer" style="display:block; height:155px; position:relative; background:#e5ecf6; overflow:hidden;" title="Nhấn để mở Google Maps">
-          <img src="${mapPreviewUrl}" alt="${escapeHtml(locAddress)}" loading="lazy" style="width:100%; height:100%; object-fit:cover; display:block;">
-          <span style="position:absolute; right:6px; bottom:6px; background:rgba(15,23,42,0.72); color:#fff; font-size:10px; padding:2px 6px; border-radius:4px;">OpenStreetMap</span>
+        <a href="${gmapsUrl}" target="_blank" rel="noopener noreferrer" class="loc-card-map-link" title="Mở vị trí trên Google Maps">
+          <img src="${mapPreviewUrl}" alt="${escapeHtml(locAddress)}" loading="lazy" class="loc-card-map-img">
+          <span class="loc-card-open-pill">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+            Google Maps
+          </span>
         </a>
-        <div style="padding:8px 10px; background:#ffffff; display:flex; gap:6px; justify-content:space-between; border-top:1px solid #edf2f7;">
-          <a href="${gmapsUrl}" target="_blank" rel="noopener noreferrer" style="flex:1; text-align:center; padding:5px 6px; background:#0068ff; color:#fff; text-decoration:none; border-radius:6px; font-size:11.5px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; gap:4px;">
-            <span>🗺️ Google Maps</span>
+        <div class="loc-card-info">
+          <div class="loc-card-title">${escapeHtml(locAddress)}</div>
+          <div class="loc-card-coords">${coordsShort}</div>
+        </div>
+        <div class="loc-card-actions">
+          <a href="${gmapsDirUrl}" target="_blank" rel="noopener noreferrer" class="loc-card-action-btn primary">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
+            <span>Chỉ đường</span>
           </a>
-          <a href="${gmapsDirUrl}" target="_blank" rel="noopener noreferrer" style="flex:1; text-align:center; padding:5px 6px; background:#0ea5e9; color:#fff; text-decoration:none; border-radius:6px; font-size:11.5px; font-weight:600; display:inline-flex; align-items:center; justify-content:center; gap:4px;">
-            <span>🚗 Chỉ đường</span>
-          </a>
-          <button type="button" onclick="navigator.clipboard.writeText('${coordsStr}'); showToast('Đã sao chép tọa độ: ${coordsStr}');" style="padding:5px 8px; background:#f1f5f9; border:1px solid #cbd5e1; border-radius:6px; cursor:pointer; font-size:11.5px; font-weight:600; color:#334155;" title="Sao chép tọa độ">
-            📋
+          <div class="loc-card-action-sep"></div>
+          <button type="button" class="loc-card-action-btn" onclick="navigator.clipboard.writeText('${coordsStr}'); showToast('Đã sao chép tọa độ: ${coordsStr}');" title="Sao chép tọa độ GPS">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span>Sao chép</span>
           </button>
         </div>
       </div>
@@ -1617,7 +1621,7 @@ function renderTimeline() {
 
   if (messagesToRender.length === 0) {
     const convTitle = state.currentConversation?.title || 'Cuộc trò chuyện';
-    const convAvatar = state.currentConversation?.avatar_url || 'https://ui-avatars.com/api/?name=Chat&background=0068ff&color=ffffff';
+    const convAvatar = state.currentConversation?.avatar_url || makeInitialsAvatar(convTitle);
     timeline.innerHTML = `
       <div class="empty-chat-state" style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; text-align:center; padding:32px 16px; color:var(--zalo-text-muted);">
         <img src="${convAvatar}" style="width:72px; height:72px; border-radius:50%; object-fit:cover; margin-bottom:14px; box-shadow:0 4px 12px rgba(0,0,0,0.08);">
@@ -1874,8 +1878,103 @@ async function toggleReaction(msgId, emoji) {
   }
 }
 
+function _openAppDialog({ title = 'Xác nhận', message = '', mode = 'confirm', defaultValue = '', placeholder = '', confirmText = 'Xác nhận', cancelText = 'Hủy', danger = false }) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById('appDialogModal');
+    const titleEl = document.getElementById('appDialogTitle');
+    const msgEl = document.getElementById('appDialogMessage');
+    const inputWrap = document.getElementById('appDialogInputWrap');
+    const inputEl = document.getElementById('appDialogInput');
+    const btnOk = document.getElementById('appDialogConfirmBtn');
+    const btnCancel = document.getElementById('appDialogCancelBtn');
+    const btnClose = document.getElementById('appDialogCloseBtn');
+
+    if (!modal || !btnOk || !btnCancel) {
+      resolve(mode === 'prompt' ? null : false);
+      return;
+    }
+
+    if (titleEl) titleEl.textContent = title;
+    if (msgEl) msgEl.textContent = message;
+    btnOk.textContent = confirmText;
+    btnCancel.textContent = cancelText;
+    btnOk.classList.toggle('btn-danger', !!danger);
+
+    if (mode === 'prompt') {
+      if (inputWrap) inputWrap.style.display = 'block';
+      if (inputEl) {
+        inputEl.value = defaultValue || '';
+        inputEl.placeholder = placeholder || '';
+      }
+    } else {
+      if (inputWrap) inputWrap.style.display = 'none';
+    }
+
+    const finish = (val) => {
+      modal.classList.remove('active');
+      btnOk.onclick = null;
+      btnCancel.onclick = null;
+      if (btnClose) btnClose.onclick = null;
+      modal.onclick = null;
+      document.removeEventListener('keydown', onKey);
+      resolve(val);
+    };
+
+    const onKey = (e) => {
+      if (!modal.classList.contains('active')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        finish(mode === 'prompt' ? null : false);
+      } else if (e.key === 'Enter' && (mode === 'prompt' || document.activeElement !== btnCancel)) {
+        e.preventDefault();
+        finish(mode === 'prompt' ? (inputEl ? inputEl.value : '') : true);
+      }
+    };
+
+    btnOk.onclick = () => finish(mode === 'prompt' ? (inputEl ? inputEl.value : '') : true);
+    btnCancel.onclick = () => finish(mode === 'prompt' ? null : false);
+    if (btnClose) btnClose.onclick = () => finish(mode === 'prompt' ? null : false);
+    modal.onclick = (e) => { if (e.target === modal) finish(mode === 'prompt' ? null : false); };
+    document.addEventListener('keydown', onKey);
+
+    modal.classList.add('active');
+    if (mode === 'prompt' && inputEl) {
+      setTimeout(() => { inputEl.focus(); inputEl.select(); }, 40);
+    } else {
+      setTimeout(() => btnOk.focus(), 40);
+    }
+  });
+}
+
+function showAppConfirm(message, opts = {}) {
+  return _openAppDialog({
+    mode: 'confirm',
+    title: opts.title || 'Xác nhận thao tác',
+    message,
+    confirmText: opts.confirmText || 'Đồng ý',
+    cancelText: opts.cancelText || 'Hủy',
+    danger: !!opts.danger
+  });
+}
+
+function showAppPrompt(message, defaultValue = '', opts = {}) {
+  return _openAppDialog({
+    mode: 'prompt',
+    title: opts.title || 'Nhập thông tin',
+    message,
+    defaultValue,
+    placeholder: opts.placeholder || '',
+    confirmText: opts.confirmText || 'Lưu thay đổi',
+    cancelText: opts.cancelText || 'Hủy'
+  });
+}
+
 async function recallMessage(msgId) {
-  if (!confirm("Bạn có chắc chắn muốn thu hồi tin nhắn này? Tin nhắn sẽ được thu hồi với tất cả thành viên trong cuộc trò chuyện.")) {
+  const ok = await showAppConfirm(
+    "Bạn có chắc chắn muốn thu hồi tin nhắn này? Tin nhắn sẽ được thu hồi với tất cả thành viên trong cuộc trò chuyện.",
+    { title: "Thu hồi tin nhắn", confirmText: "Thu hồi", danger: true }
+  );
+  if (!ok) {
     return;
   }
 
@@ -1919,7 +2018,11 @@ async function recallMessage(msgId) {
 }
 
 async function deleteMessageForMe(msgId) {
-  if (!confirm("Tin nhắn này sẽ bị xóa chỉ ở phía bạn. Bạn có muốn tiếp tục?")) {
+  const ok = await showAppConfirm(
+    "Tin nhắn này sẽ bị ẩn chỉ ở phía bạn. Bạn có muốn tiếp tục?",
+    { title: "Xóa ở phía tôi", confirmText: "Xóa", danger: true }
+  );
+  if (!ok) {
     return;
   }
   try {
@@ -2035,7 +2138,64 @@ function copyMessageContent(msgId) {
 }
 
 let _loadConvTimer = null;
-function scheduleLoadConversations() {
+function updateConversationPreviewInPlace(convId, previewText, timeLabel) {
+  const cid = parseInt(convId);
+  if (!cid) return false;
+  const convObj = state.conversations.find(c => parseInt(c.id) === cid);
+  if (!convObj) return false;
+
+  if (previewText) {
+    if (typeof convObj.last_message === 'object' && convObj.last_message) {
+      convObj.last_message.preview = previewText;
+    } else {
+      convObj.last_message = { preview: previewText, type: 'text' };
+    }
+  }
+  if (timeLabel) {
+    convObj.time_label = timeLabel;
+    convObj.updated_at = timeLabel;
+  }
+
+  const container = document.getElementById('conversationsContainer');
+  const itemEl = container?.querySelector(`.conversation-item[data-conv-id="${cid}"]`);
+  if (!itemEl) return false;
+
+  const snippetEl = itemEl.querySelector('.item-snippet');
+  if (snippetEl && previewText) {
+    snippetEl.textContent = previewText;
+    snippetEl.title = previewText;
+  }
+  const timeEl = itemEl.querySelector('.item-time');
+  if (timeEl && timeLabel) {
+    timeEl.textContent = timeLabel;
+  }
+  // Đưa lên đầu danh sách (ngay dưới các hội thoại ghim nếu hội thoại này không ghim)
+  if (!convObj.is_pinned && container) {
+    const firstUnpinned = container.querySelector('.conversation-item:not(.is-pinned)');
+    if (firstUnpinned && firstUnpinned !== itemEl) {
+      container.insertBefore(itemEl, firstUnpinned);
+    }
+  }
+  return true;
+}
+
+function scheduleLoadConversations(newMsgHint = null) {
+  if (newMsgHint && newMsgHint.conversation_id) {
+    let preview = newMsgHint.content || '';
+    if (newMsgHint.message_type === 'image') preview = '[Hình ảnh]';
+    else if (newMsgHint.message_type === 'video') preview = '[Video]';
+    else if (newMsgHint.message_type === 'audio') preview = '[Tin nhắn thoại]';
+    else if (newMsgHint.message_type === 'file') preview = `[Tệp tin] ${newMsgHint.attachment_name || ''}`.trim();
+    else if (newMsgHint.message_type === 'location') preview = `[Vị trí] ${newMsgHint.location_address || ''}`.trim();
+    else if (preview.startsWith('[ENC:AES-256-GCM]')) preview = preview.replace('[ENC:AES-256-GCM]', '');
+
+    const updated = updateConversationPreviewInPlace(
+      newMsgHint.conversation_id,
+      preview,
+      newMsgHint.formatted_time || ''
+    );
+    if (updated) return; // Đã cập nhật trực tiếp DOM cực mượt, không cần render lại toàn bộ cột trái!
+  }
   if (_loadConvTimer) clearTimeout(_loadConvTimer);
   _loadConvTimer = setTimeout(() => {
     _loadConvTimer = null;
@@ -2089,13 +2249,28 @@ function openLightbox(url) {
   const img = document.getElementById('lightboxImg');
   const download = document.getElementById('lightboxDownloadBtn');
   if (img) img.src = url;
-  if (download) download.href = url;
+  if (download) {
+    download.href = url;
+    const fname = (url || '').split('/').pop().split('?')[0] || 'vku_netchat_image.jpg';
+    download.setAttribute('download', fname);
+  }
   if (modal) modal.classList.add('active');
+}
+
+function _formatAudioTime(sec) {
+  if (!isFinite(sec) || sec < 0) return '00:00';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 function togglePlayAudio(btn, url) {
   let audio = btn._audioInstance;
-  const bars = btn.closest('.msg-audio-card')?.querySelectorAll('.wave-bar') || [];
+  const card = btn.closest('.msg-audio-card');
+  const bars = card?.querySelectorAll('.wave-bar') || [];
+  const fillEl = card?.querySelector('.audio-progress-fill');
+  const durEl = card?.querySelector('.audio-duration-label');
+  if (durEl && !btn._origDurLabel) btn._origDurLabel = durEl.textContent;
 
   if (!audio || btn._audioUrl !== url) {
     if (audio) {
@@ -2104,9 +2279,18 @@ function togglePlayAudio(btn, url) {
     audio = new Audio(url);
     btn._audioInstance = audio;
     btn._audioUrl = url;
+    audio.ontimeupdate = () => {
+      if (audio.duration && isFinite(audio.duration)) {
+        const pct = Math.min(100, Math.max(0, (audio.currentTime / audio.duration) * 100));
+        if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
+        if (durEl) durEl.textContent = `${_formatAudioTime(audio.currentTime)} / ${_formatAudioTime(audio.duration)}`;
+      }
+    };
     audio.onended = () => {
       btn.innerHTML = '▶';
       bars.forEach(b => b.classList.remove('active'));
+      if (fillEl) fillEl.style.width = '0%';
+      if (durEl && btn._origDurLabel) durEl.textContent = btn._origDurLabel;
     };
   }
 
@@ -2125,6 +2309,15 @@ function togglePlayAudio(btn, url) {
     bars.forEach(b => b.classList.remove('active'));
   }
 }
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const lb = document.getElementById('imageLightboxModal');
+    if (lb && lb.classList.contains('active')) {
+      closeModal('imageLightboxModal');
+    }
+  }
+});
 
 // ==============================================================================
 // 4. SENDING MESSAGES (Text, Image, Audio, Code)
@@ -2971,6 +3164,28 @@ function startSync() {
 // 7. CONTACTS (DANH BẠ) & MY CLOUD (CLOUD CỦA TÔI)
 // ==============================================================================
 
+function updateContactsBadge(pendingCount) {
+  const badge = document.getElementById('railContactsBadge');
+  if (!badge) return;
+  const cnt = Number(pendingCount) || 0;
+  if (cnt > 0) {
+    badge.textContent = cnt > 99 ? '99+' : String(cnt);
+    badge.style.display = 'flex';
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+async function refreshFriendRequestsBadge() {
+  try {
+    const res = await fetch('/api/contacts/');
+    if (!res.ok) return;
+    const data = await res.json();
+    const reqs = Array.isArray(data?.friend_requests) ? data.friend_requests : [];
+    updateContactsBadge(reqs.length);
+  } catch (e) {}
+}
+
 async function loadContacts() {
   const container = document.getElementById('contactsContainer');
   if (!container) return;
@@ -2986,7 +3201,9 @@ async function loadContacts() {
     addFriendBanner.className = 'contact-add-friend-banner';
     addFriendBanner.innerHTML = `
       <div class="banner-left">
-        <div class="banner-icon">📱</div>
+        <div class="banner-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>
+        </div>
         <div class="banner-text">
           <div class="banner-title">Thêm bạn mới</div>
           <div class="banner-sub">Tìm kiếm bạn bè bằng số điện thoại</div>
@@ -2997,30 +3214,37 @@ async function loadContacts() {
     addFriendBanner.onclick = openNewChatModal;
     container.appendChild(addFriendBanner);
 
-    // 1. Lời mời kết bạn đang chờ (Pending Friend Requests)
-    if (data.friend_requests && data.friend_requests.length > 0) {
+    // 1. Lời mời kết bạn đang chờ (Incoming Friend Requests)
+    const incomingReqs = Array.isArray(data.friend_requests) ? data.friend_requests : [];
+    const sentReqs = Array.isArray(data.sent_requests) ? data.sent_requests : [];
+    const groupsList = Array.isArray(data.groups) ? data.groups : [];
+    const contactsList = Array.isArray(data) ? data : (Array.isArray(data.contacts) ? data.contacts : []);
+    updateContactsBadge(incomingReqs.length);
+
+    if (incomingReqs.length > 0) {
       const reqHeading = document.createElement('div');
       reqHeading.className = 'contacts-section-heading';
-      reqHeading.innerHTML = `🔔 Lời mời kết bạn (${data.friend_requests.length})`;
+      reqHeading.innerHTML = `Lời mời kết bạn (${incomingReqs.length})`;
       reqHeading.style.color = '#0068ff';
       container.appendChild(reqHeading);
 
-      data.friend_requests.forEach(r => {
+      incomingReqs.forEach(r => {
+        const avSrc = r.sender_avatar || r.avatar_url || makeInitialsAvatar(r.display_name || r.username);
         const card = document.createElement('div');
         card.className = 'contact-item-card friend-req-card';
         card.style.cssText = 'background: rgba(0, 104, 255, 0.06); border-left: 3px solid #0068ff; margin-bottom: 6px;';
         card.innerHTML = `
           <div class="contact-item-left">
             <div class="contact-avatar-wrapper">
-              <img src="${r.sender_avatar || 'https://ui-avatars.com/api/?name=User&background=0068ff&color=ffffff'}" alt="${escapeHtml(r.display_name)}">
+              <img src="${avSrc}" alt="${escapeHtml(r.display_name)}">
             </div>
             <div class="contact-info-text">
               <div class="contact-name">${escapeHtml(r.display_name)}</div>
-              <div class="contact-sub">${r.phone ? r.phone : `@${r.username}`} • ${r.created_at}</div>
+              <div class="contact-sub">${r.phone ? escapeHtml(r.phone) : `@${escapeHtml(r.username)}`} • ${escapeHtml(r.created_at || '')}</div>
             </div>
           </div>
           <div style="display:flex; gap:6px;">
-            <button class="contact-chat-btn" style="background:#16a34a; padding:6px 12px; font-weight:600;" onclick="respondFriendRequest(${r.id}, 'accept')">Đồng ý</button>
+            <button class="contact-chat-btn" style="background:#0068ff; padding:6px 12px; font-weight:600;" onclick="respondFriendRequest(${r.id}, 'accept')">Đồng ý</button>
             <button class="contact-chat-btn" style="background:#64748b; padding:6px 10px;" onclick="respondFriendRequest(${r.id}, 'reject')">Từ chối</button>
           </div>
         `;
@@ -3028,14 +3252,42 @@ async function loadContacts() {
       });
     }
 
+    // 1.5 Lời mời kết bạn đã gửi (Outgoing Pending Requests)
+    if (sentReqs.length > 0) {
+      const sentHeading = document.createElement('div');
+      sentHeading.className = 'contacts-section-heading';
+      sentHeading.innerText = `Lời mời đã gửi (${sentReqs.length})`;
+      container.appendChild(sentHeading);
+
+      sentReqs.forEach(r => {
+        const avSrc = r.avatar_url || makeInitialsAvatar(r.display_name || r.username);
+        const card = document.createElement('div');
+        card.className = 'contact-item-card';
+        card.style.cssText = 'opacity: 0.9;';
+        card.innerHTML = `
+          <div class="contact-item-left">
+            <div class="contact-avatar-wrapper">
+              <img src="${avSrc}" alt="${escapeHtml(r.display_name)}">
+            </div>
+            <div class="contact-info-text">
+              <div class="contact-name">${escapeHtml(r.display_name)}</div>
+              <div class="contact-sub">${r.phone ? escapeHtml(r.phone) : `@${escapeHtml(r.username)}`} • Đang chờ xác nhận</div>
+            </div>
+          </div>
+          <button class="contact-chat-btn" style="background:#64748b; padding:5px 10px; font-size:12px;" onclick="respondFriendRequest(${r.id}, 'cancel')">Thu hồi</button>
+        `;
+        container.appendChild(card);
+      });
+    }
+
     // 2. Nhóm đã tham gia (Groups Section)
-    if (data.groups && data.groups.length > 0) {
+    if (groupsList.length > 0) {
       const grpHeading = document.createElement('div');
       grpHeading.className = 'contacts-section-heading';
-      grpHeading.innerText = `Nhóm đã tham gia (${data.groups.length})`;
+      grpHeading.innerText = `Nhóm đã tham gia (${groupsList.length})`;
       container.appendChild(grpHeading);
 
-      data.groups.forEach(g => {
+      groupsList.forEach(g => {
         const card = document.createElement('div');
         card.className = 'contact-item-card';
         card.innerHTML = `
@@ -3061,11 +3313,11 @@ async function loadContacts() {
     // 3. Danh sách bạn bè (Friends Section)
     const friendHeading = document.createElement('div');
     friendHeading.className = 'contacts-section-heading';
-    friendHeading.innerText = `Danh sách bạn bè (${data.contacts ? data.contacts.length : 0})`;
+    friendHeading.innerText = `Danh sách bạn bè (${contactsList.length})`;
     container.appendChild(friendHeading);
 
-    if (data.contacts && data.contacts.length > 0) {
-      data.contacts.forEach(u => {
+    if (contactsList.length > 0) {
+      contactsList.forEach(u => {
         const card = document.createElement('div');
         card.className = 'contact-item-card';
         const onlineDot = u.is_online ? '<div class="contact-online-dot"></div>' : '';
@@ -3706,8 +3958,9 @@ async function openCreateGroupModal() {
       fetch('/api/contacts/').catch(() => null)
     ]);
 
-    const contacts = (contactsRes && contactsRes.ok) ? await contactsRes.json() : [];
-    (Array.isArray(contacts) ? contacts : []).forEach(c => {
+    const contactsPayload = (contactsRes && contactsRes.ok) ? await contactsRes.json() : [];
+    const contactsArr = Array.isArray(contactsPayload) ? contactsPayload : (contactsPayload?.contacts || []);
+    contactsArr.forEach(c => {
       const uid = Number(c.id || 0);
       if (!uid || uid === myId) return;
       const existing = candidatesMap.get(uid);
@@ -4639,8 +4892,38 @@ async function sendPastedImage() {
 // 11. WEBSOCKET REAL-TIME CHAT & WEBRTC P2P VOICE/VIDEO CALLS (Phase 3: LTM Core)
 // ==============================================================================
 
+let _wsReconnectTimer = null;
+let _wsWasDisconnected = false;
+
+function showTcpReconnectBanner(show, text = '') {
+  const banner = document.getElementById('tcpReconnectBanner');
+  const txt = document.getElementById('tcpReconnectText');
+  if (!banner) return;
+  if (show) {
+    if (txt && text) txt.textContent = text;
+    banner.style.display = 'flex';
+  } else {
+    banner.style.display = 'none';
+  }
+}
+
+async function manualReconnectWebSocket() {
+  showTcpReconnectBanner(true, 'Đang kết nối lại tới máy chủ TCP...');
+  try {
+    await fetch('/api/reconnect_tcp/', { method: 'POST' });
+  } catch (e) {}
+  if (!state.isWsConnected && state.currentConversationId) {
+    connectWebSocket(state.currentConversationId);
+  }
+}
+
 function connectWebSocket(convId) {
+  if (_wsReconnectTimer) {
+    clearTimeout(_wsReconnectTimer);
+    _wsReconnectTimer = null;
+  }
   if (state.chatSocket) {
+    state.chatSocket._intentionalClose = true;
     try {
       state.chatSocket.close();
     } catch (e) {}
@@ -4668,6 +4951,11 @@ function connectWebSocket(convId) {
 
     socket.onopen = () => {
       state.isWsConnected = true;
+      showTcpReconnectBanner(false);
+      if (_wsWasDisconnected) {
+        _wsWasDisconnected = false;
+        showToast('Đã kết nối lại máy chủ TCP thành công!');
+      }
       console.log(`[WebSocket] Đã kết nối kênh chat ws:// cho hội thoại #${convId}`);
       startWebSocketPing();
       if (state.lastMessageId) {
@@ -4702,6 +4990,15 @@ function connectWebSocket(convId) {
       if (document.getElementById('networkInspectorModal')?.style.display !== 'none') {
         updateNetworkInspectorUI();
       }
+      if (!socket._intentionalClose && state.currentConversationId) {
+        _wsWasDisconnected = true;
+        showTcpReconnectBanner(true, 'Mất kết nối tới máy chủ TCP — đang tự động kết nối lại...');
+        _wsReconnectTimer = setTimeout(() => {
+          if (!state.isWsConnected && state.currentConversationId) {
+            connectWebSocket(state.currentConversationId);
+          }
+        }, 2500);
+      }
       console.log("[WebSocket] Đã đóng kết nối (code:", e.code, ")");
     };
 
@@ -4710,6 +5007,10 @@ function connectWebSocket(convId) {
       state.isWsConnected = false;
       stopWebSocketPing();
       updateLatencyBadge(null);
+      if (!socket._intentionalClose) {
+        _wsWasDisconnected = true;
+        showTcpReconnectBanner(true, 'Kết nối tạm gián đoạn — đang tự động kết nối lại...');
+      }
       if (document.getElementById('networkInspectorModal')?.style.display !== 'none') {
         updateNetworkInspectorUI();
       }
@@ -4768,7 +5069,7 @@ function handleWebSocketMessage(data) {
         }
       }
     }
-    scheduleLoadConversations();
+    scheduleLoadConversations(newMsg);
   } else if (type === 'pong') {
     const now = Date.now();
     const rtt = Math.max(1, now - (data.client_timestamp || now));
@@ -4908,16 +5209,32 @@ function handleWebSocketMessage(data) {
       }
     }
   } else if (type === 'friend_request_received') {
-    showToast(`🔔 ${data.data?.display_name || 'Ai đó'} vừa gửi lời mời kết bạn cho bạn!`, 6000);
+    showToast(`${data.data?.display_name || 'Ai đó'} vừa gửi lời mời kết bạn cho bạn!`, 6000);
     playNotificationSound();
     loadContacts();
+    refreshFriendRequestsBadge();
   } else if (type === 'friend_request_accepted') {
-    showToast(`🎉 ${data.data?.display_name || 'Bạn bè'} đã chấp nhận lời mời kết bạn!`, 6000);
+    showToast(`${data.data?.display_name || 'Bạn bè'} đã chấp nhận lời mời kết bạn!`, 6000);
     playNotificationSound();
     loadConversations();
     loadContacts();
+  } else if (type === 'friend_request_cancelled') {
+    loadContacts();
+    refreshFriendRequestsBadge();
   } else if (type === 'file_transfer_progress') {
     showFileTransferProgress(data.file_name, data.progress, data.sent_bytes, data.total_bytes);
+  } else if (type === 'tcp_status') {
+    const hostLabel = data.host ? `${data.host}:${data.port || 5555}` : 'máy chủ TCP';
+    const dot = document.querySelector('#currentChatSubtitle .online-indicator');
+    if (data.connected) {
+      showTcpReconnectBanner(false);
+      if (dot) dot.style.backgroundColor = '#10b981';
+      showToast(`Đã khôi phục kết nối tới ${hostLabel}!`);
+      loadConversations();
+    } else {
+      showTcpReconnectBanner(true, `Mất kết nối tới ${hostLabel} — đang tự động kết nối lại...`);
+      if (dot) dot.style.backgroundColor = '#ef4444';
+    }
   } else if (type === 'system_warning') {
     showToast(data.message, 4000);
   } else if (type === 'webrtc_signal') {
@@ -5039,7 +5356,7 @@ function createVirtualVideoStream(avatarUrl, displayName) {
 
   const avatarImg = new Image();
   avatarImg.crossOrigin = 'anonymous';
-  avatarImg.src = avatarUrl || 'https://ui-avatars.com/api/?name=User&background=0068ff&color=ffffff';
+  avatarImg.src = avatarUrl || makeInitialsAvatar(displayName || 'U');
 
   let wave = 0;
   function renderFrame() {
@@ -5653,7 +5970,7 @@ async function startWebRTCCall(callType) {
   if (modal) modal.style.display = 'flex';
 
   const peerName = state.currentConversation?.title || "Đối phương";
-  const peerAvatar = state.currentConversation?.avatar_url || "https://ui-avatars.com/api/?name=User&background=0068ff&color=ffffff";
+  const peerAvatar = state.currentConversation?.avatar_url || makeInitialsAvatar(peerName);
   updateCallStageUI(peerName, peerAvatar, "Đang đổ chuông...", true);
 
   try {
@@ -5750,7 +6067,7 @@ async function acceptIncomingCall() {
   if (callModal) callModal.style.display = 'flex';
 
   const callerName = signal.sender_name || "Đối phương";
-  const callerAvatar = signal.sender_avatar || "https://ui-avatars.com/api/?name=User&background=0068ff&color=ffffff";
+  const callerAvatar = signal.sender_avatar || makeInitialsAvatar(callerName);
   updateCallStageUI(callerName, callerAvatar, "Đang kết nối...", false);
 
   try {
@@ -6616,7 +6933,11 @@ async function toggleScreenShare() {
 async function editGroupName() {
   if (!state.currentConversation || !state.currentConversation.is_group) return;
   const currentTitle = state.currentConversation.title || '';
-  const newName = prompt("Nhập tên mới cho nhóm trò chuyện:", currentTitle);
+  const newName = await showAppPrompt(
+    "Nhập tên mới cho nhóm trò chuyện:",
+    currentTitle,
+    { title: "Đổi tên nhóm", placeholder: "Nhập tên nhóm mới...", confirmText: "Lưu tên nhóm" }
+  );
   if (!newName || !newName.trim() || newName.trim() === currentTitle) return;
 
   try {
@@ -6683,7 +7004,11 @@ async function handleGroupAvatarSelected(e) {
 
 async function removeMemberFromGroup(userId, memberName) {
   if (!state.currentConversationId) return;
-  if (!confirm(`Bạn có chắc muốn xóa thành viên "${memberName}" khỏi nhóm?`)) return;
+  const ok = await showAppConfirm(
+    `Bạn có chắc muốn xóa thành viên "${memberName}" khỏi nhóm?`,
+    { title: "Xóa thành viên", confirmText: "Xóa khỏi nhóm", danger: true }
+  );
+  if (!ok) return;
 
   try {
     const res = await fetch(`/api/conversations/${state.currentConversationId}/remove_member/`, {
@@ -6708,7 +7033,11 @@ async function removeMemberFromGroup(userId, memberName) {
 
 async function transferGroupAdmin(userId, memberName) {
   if (!state.currentConversationId) return;
-  if (!confirm(`Bạn có chắc muốn chuyển quyền Trưởng nhóm cho "${memberName}"?`)) return;
+  const ok = await showAppConfirm(
+    `Bạn có chắc muốn chuyển quyền Trưởng nhóm cho "${memberName}"?`,
+    { title: "Chuyển quyền trưởng nhóm", confirmText: "Chuyển quyền" }
+  );
+  if (!ok) return;
 
   try {
     const res = await fetch(`/api/conversations/${state.currentConversationId}/change_role/`, {
@@ -6733,7 +7062,11 @@ async function transferGroupAdmin(userId, memberName) {
 
 async function leaveCurrentGroup() {
   if (!state.currentConversation || !state.currentConversationId) return;
-  if (!confirm(`Bạn có chắc muốn rời khỏi nhóm "${state.currentConversation.title}"?`)) return;
+  const ok = await showAppConfirm(
+    `Bạn có chắc muốn rời khỏi nhóm "${state.currentConversation.title}"?`,
+    { title: "Rời khỏi nhóm", confirmText: "Rời nhóm", danger: true }
+  );
+  if (!ok) return;
 
   try {
     const res = await fetch(`/api/conversations/${state.currentConversationId}/leave/`, {
@@ -6760,7 +7093,11 @@ async function leaveCurrentGroup() {
 
 async function disbandCurrentGroup() {
   if (!state.currentConversation || !state.currentConversationId) return;
-  if (!confirm(`CẢNH BÁO: Bạn có chắc muốn GIẢI TÁN nhóm "${state.currentConversation.title}"? Tất cả thành viên sẽ bị xóa khỏi nhóm.`)) return;
+  const ok = await showAppConfirm(
+    `CẢNH BÁO: Bạn có chắc muốn GIẢI TÁN nhóm "${state.currentConversation.title}"? Tất cả thành viên sẽ bị xóa khỏi nhóm và không thể hoàn tác.`,
+    { title: "Giải tán nhóm", confirmText: "Giải tán nhóm", danger: true }
+  );
+  if (!ok) return;
 
   try {
     const res = await fetch(`/api/conversations/${state.currentConversationId}/disband/`, {
