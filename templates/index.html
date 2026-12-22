@@ -18,7 +18,7 @@
       <div class="nav-rail-top">
         <!-- User Avatar with Online Dot -->
         <div class="user-avatar-button" id="railUserAvatarBtn" title="Xem hồ sơ & Cập nhật ảnh">
-          <img id="railUserAvatarImg" src="https://ui-avatars.com/api/?name=User&background=ffffff&color=0068ff&bold=true" alt="Avatar">
+          <img id="railUserAvatarImg" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'><circle cx='32' cy='32' r='32' fill='%23ffffff'/><text x='50%25' y='54%25' font-family='sans-serif' font-size='22' font-weight='700' fill='%230068ff' dominant-baseline='middle' text-anchor='middle'>U</text></svg>" alt="Avatar">
           <div class="online-status-dot"></div>
         </div>
 
@@ -31,10 +31,11 @@
         </div>
 
         <!-- Contacts tab -->
-        <div class="rail-item" id="tabContacts" title="Danh bạ">
+        <div class="rail-item" id="tabContacts" title="Danh bạ & Lời mời kết bạn">
           <svg viewBox="0 0 24 24">
             <path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-7 3c1.93 0 3.5 1.57 3.5 3.5S13.93 13 12 13s-3.5-1.57-3.5-3.5S10.07 6 12 6zm7 13H5v-.23c0-.62.28-1.2.76-1.58C7.47 15.82 9.64 15 12 15s4.53.82 6.24 2.19c.48.38.76.97.76 1.58V19z"/>
           </svg>
+          <span class="rail-badge" id="railContactsBadge" style="display:none;">0</span>
         </div>
 
         <!-- To-do / Tasks tab -->
@@ -137,10 +138,19 @@
       <!-- Drag & Drop Overlay Indicator -->
       <div class="chat-drag-overlay" id="chatDragOverlay" style="display:none;">
         <div class="drag-overlay-card">
-          <div style="font-size: 42px; margin-bottom: 8px;">📂</div>
+          <div style="margin-bottom: 10px; color: var(--zalo-primary); display:flex; justify-content:center;">
+            <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          </div>
           <div style="font-size: 16px; font-weight: 700; color: var(--zalo-primary);">Thả tệp tin hoặc ảnh vào đây</div>
-          <div style="font-size: 13px; color: #666; margin-top: 4px;">Tự động gửi trực tiếp tới cuộc trò chuyện này</div>
+          <div style="font-size: 13px; color: var(--zalo-text-muted); margin-top: 4px;">Tự động gửi trực tiếp tới cuộc trò chuyện này</div>
         </div>
+      </div>
+
+      <!-- TCP / WebSocket Reconnect Banner -->
+      <div class="tcp-reconnect-banner" id="tcpReconnectBanner" style="display:none;">
+        <span class="tcp-reconnect-dot"></span>
+        <span id="tcpReconnectText">Mất kết nối tới máy chủ TCP — đang tự động kết nối lại...</span>
+        <button type="button" class="tcp-reconnect-retry-btn" onclick="manualReconnectWebSocket()">Thử lại</button>
       </div>
 
       <!-- Chat Header -->
@@ -189,6 +199,10 @@
           <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
           <input type="text" id="inChatSearchInput" placeholder="Tìm kiếm tin nhắn trong hội thoại này...">
           <span class="search-result-count" id="searchResultCount"></span>
+          <div class="search-nav-controls" id="searchNavControls" style="display:none;">
+            <button type="button" class="search-nav-btn" id="btnSearchPrev" title="Kết quả trước (Shift+Enter)">▲</button>
+            <button type="button" class="search-nav-btn" id="btnSearchNext" title="Kết quả tiếp theo (Enter)">▼</button>
+          </div>
         </div>
         <button class="search-close-btn" id="btnCloseSearch" title="Đóng tìm kiếm">&times;</button>
       </div>
@@ -242,8 +256,8 @@
 
       <!-- Messages History Timeline -->
       <div class="chat-timeline" id="chatTimeline">
-        <div class="date-divider">
-          <span class="date-pill">T2 21/09/2026</span>
+        <div class="date-divider" style="display:none;">
+          <span class="date-pill">Hôm nay</span>
         </div>
         <!-- Messages rendered dynamically via JS -->
       </div>
@@ -340,16 +354,16 @@
         </div>
 
         <!-- Image / Video / File Attachment Preview Bar (Trước khi gửi kèm chú thích) -->
-        <div class="chat-attachment-preview-bar" id="chatAttachmentPreviewBar" style="display:none; padding:8px 14px; background:#f0f7ff; border-top:1px solid #d0e4ff; align-items:center; justify-content:space-between;">
+        <div class="chat-attachment-preview-bar" id="chatAttachmentPreviewBar" style="display:none;">
           <div style="display:flex; align-items:center; gap:10px;">
-            <img id="attachedImagePreviewThumb" src="" alt="preview" style="width:42px; height:42px; object-fit:cover; border-radius:6px; border:1px solid #b8d5ff;">
-            <video id="attachedVideoPreviewThumb" style="width:56px; height:42px; object-fit:cover; border-radius:6px; border:1px solid #b8d5ff; display:none;" muted></video>
+            <img id="attachedImagePreviewThumb" src="" alt="preview" class="attach-preview-thumb">
+            <video id="attachedVideoPreviewThumb" class="attach-preview-video" muted></video>
             <div>
-              <div id="attachedImageName" style="font-weight:600; font-size:12.5px; color:#0052cc; max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
-              <div id="attachedImageSize" style="font-size:11px; color:#666;"></div>
+              <div id="attachedImageName" class="attach-preview-name"></div>
+              <div id="attachedImageSize" class="attach-preview-size"></div>
             </div>
           </div>
-          <button type="button" class="reply-cancel-btn" id="btnCancelAttachedImage" title="Hủy tệp đính kèm" style="border:none; background:transparent; cursor:pointer; font-size:22px; line-height:1; color:#888; padding:0 6px;">&times;</button>
+          <button type="button" class="reply-cancel-btn attach-cancel-btn" id="btnCancelAttachedImage" title="Hủy tệp đính kèm">&times;</button>
         </div>
 
         <!-- Input Box -->
@@ -410,7 +424,7 @@
       <div class="info-sidebar-body">
         <div class="info-avatar-section">
           <div class="info-avatar-wrapper">
-            <img id="infoPanelAvatar" src="https://ui-avatars.com/api/?name=Chat&background=0068ff&color=ffffff" alt="Avatar">
+            <img id="infoPanelAvatar" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'><circle cx='32' cy='32' r='32' fill='%230068ff'/><text x='50%25' y='54%25' font-family='sans-serif' font-size='20' font-weight='700' fill='%23ffffff' dominant-baseline='middle' text-anchor='middle'>NC</text></svg>" alt="Avatar">
             <button class="info-avatar-edit-badge" id="btnChangeGroupAvatar" title="Đổi ảnh đại diện nhóm" style="display: none;">
               <svg viewBox="0 0 24 24"><path d="M3 4V1h2v3h3v2H5v3H3V6H0V4h3zm3 6V7h3V4h7l1.83 2H21c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H5c-1.1 0-2-.9-2-2V10h3zm7 9c2.76 0 5-2.24 5-5s-2.24-5-5-5-5 2.24-5 5 2.24 5 5 5zm-3.2-5c0 1.77 1.43 3.2 3.2 3.2s3.2-1.43 3.2-3.2-1.43-3.2-3.2-3.2-3.2 1.43-3.2 3.2z"/></svg>
             </button>
@@ -723,19 +737,26 @@
 
   <!-- 4. CREATE GROUP MODAL -->
   <div class="modal-overlay" id="createGroupModal">
-    <div class="zalo-modal-card" style="max-width: 480px;">
+    <div class="zalo-modal-card create-group-modal-card">
       <div class="modal-header">
         <h3>Tạo nhóm chat mới</h3>
         <button class="modal-close-btn" onclick="closeModal('createGroupModal')">&times;</button>
       </div>
       <div class="modal-body">
-        <div class="form-group-item" style="margin-bottom: 12px;">
-          <label>Tên nhóm</label>
+        <div class="form-group-item" style="margin-bottom: 14px;">
+          <label for="newGroupNameInput">Tên nhóm</label>
           <input type="text" id="newGroupNameInput" placeholder="Ví dụ: Nhóm Lập trình Mạng 2026">
         </div>
         <div class="form-group-item">
-          <label>Chọn thành viên thêm vào nhóm:</label>
-          <div id="groupMembersList" style="max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin-top: 6px;">
+          <div class="group-members-header-row">
+            <label for="groupMemberSearchInput">Chọn thành viên từ bạn bè &amp; người đã nhắn tin:</label>
+            <span class="group-selected-count" id="groupSelectedCount">Đã chọn 0</span>
+          </div>
+          <div class="group-member-search-wrapper">
+            <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+            <input type="text" id="groupMemberSearchInput" placeholder="Tìm tên, số điện thoại hoặc @tài_khoản...">
+          </div>
+          <div id="groupMembersList" class="group-members-list">
             <!-- Rendered by JS -->
           </div>
         </div>
@@ -787,58 +808,58 @@
     <div class="zalo-modal-card" style="max-width: 560px;">
       <div class="modal-header">
         <div style="display:flex; align-items:center; gap:8px;">
-          <span style="font-size:20px;">📍</span>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--zalo-primary)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
           <h3 style="margin:0; font-size:16px;">Chia sẻ vị trí địa lý</h3>
         </div>
         <button class="modal-close-btn" onclick="closeModal('locationModal')">&times;</button>
       </div>
-      <div class="modal-body" style="padding: 16px 20px;">
+      <div class="modal-body loc-modal-body">
         <!-- Tùy chọn lấy GPS tự động -->
         <div style="display:flex; gap:10px; margin-bottom:14px; align-items:center;">
           <button type="button" class="btn-primary" id="btnGetGPSLocation" style="display:inline-flex; align-items:center; gap:6px; font-size:13px; padding:7px 14px;">
             <svg style="width:16px; height:16px; fill:currentColor;" viewBox="0 0 24 24"><path d="M12 8c-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4-1.79-4-4-4zm8.94 3c-.46-4.17-3.77-7.48-7.94-7.94V1h-2v2.06C6.83 3.52 3.52 6.83 3.06 11H1v2h2.06c.46 4.17 3.77 7.48 7.94 7.94V23h2v-2.06c4.17-.46 7.48-3.77 7.94-7.94H23v-2h-2.06zM12 19c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z"/></svg>
             Lấy vị trí hiện tại (GPS)
           </button>
-          <span id="gpsStatusText" style="font-size:12px; color:#666;">Đang sẵn sàng...</span>
+          <span id="gpsStatusText" class="loc-modal-hint">Đang sẵn sàng...</span>
         </div>
 
         <!-- Các địa điểm gợi ý nhanh (Preset Chips) -->
         <div style="margin-bottom:14px;">
-          <label style="font-size:12px; font-weight:600; color:#555; display:block; margin-bottom:6px;">Địa điểm chọn nhanh:</label>
+          <label class="loc-modal-label">Địa điểm chọn nhanh:</label>
           <div style="display:flex; flex-wrap:wrap; gap:6px;" id="locationPresetsContainer">
-            <button type="button" class="loc-chip active" onclick="selectPresetLocation('Đại học CNTT & TT Việt - Hàn (VKU)', 15.9753, 108.2524)">🎓 ĐH VKU Đà Nẵng</button>
-            <button type="button" class="loc-chip" onclick="selectPresetLocation('Cầu Rồng, Đà Nẵng', 16.0611, 108.2272)">🐉 Cầu Rồng</button>
-            <button type="button" class="loc-chip" onclick="selectPresetLocation('Phố cổ Hội An, Quảng Nam', 15.8801, 108.3380)">🏮 Phố cổ Hội An</button>
-            <button type="button" class="loc-chip" onclick="selectPresetLocation('Hồ Hoàn Kiếm, Hà Nội', 21.0285, 105.8542)">🏛️ Hồ Gươm (Hà Nội)</button>
-            <button type="button" class="loc-chip" onclick="selectPresetLocation('Chợ Bến Thành, TP. Hồ Chí Minh', 10.7725, 106.6980)">🏙️ Chợ Bến Thành (TP.HCM)</button>
+            <button type="button" class="loc-chip active" onclick="selectPresetLocation('Đại học CNTT & TT Việt - Hàn (VKU)', 15.9753, 108.2524)">ĐH VKU Đà Nẵng</button>
+            <button type="button" class="loc-chip" onclick="selectPresetLocation('Cầu Rồng, Đà Nẵng', 16.0611, 108.2272)">Cầu Rồng</button>
+            <button type="button" class="loc-chip" onclick="selectPresetLocation('Phố cổ Hội An, Quảng Nam', 15.8801, 108.3380)">Phố cổ Hội An</button>
+            <button type="button" class="loc-chip" onclick="selectPresetLocation('Hồ Hoàn Kiếm, Hà Nội', 21.0285, 105.8542)">Hồ Gươm (Hà Nội)</button>
+            <button type="button" class="loc-chip" onclick="selectPresetLocation('Chợ Bến Thành, TP. Hồ Chí Minh', 10.7725, 106.6980)">Chợ Bến Thành (TP.HCM)</button>
           </div>
         </div>
 
         <!-- Tên địa chỉ & Tọa độ -->
         <div class="form-group-item" style="margin-bottom: 12px;">
-          <label style="font-size:12px; font-weight:600; color:#333;">Tên địa điểm / Địa chỉ hiển thị:</label>
-          <input type="text" id="locationAddressInput" placeholder="Ví dụ: Trường Đại học CNTT & Truyền thông Việt - Hàn (VKU)" value="Trường ĐH Công nghệ Thông tin & Truyền thông Việt - Hàn (VKU)">
+          <label class="loc-modal-label">Tên địa điểm / Địa chỉ hiển thị:</label>
+          <input type="text" id="locationAddressInput" placeholder="Ví dụ: Trường Đại học CNTT & Truyền thông Việt - Hàn (VKU)" value="Đại học CNTT & TT Việt - Hàn (VKU)">
         </div>
 
         <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px; margin-bottom:14px;">
-          <div>
-            <label style="font-size:12px; font-weight:600; color:#555;">Vĩ độ (Latitude):</label>
-            <input type="number" step="0.000001" id="locationLatInput" value="15.975300" style="width:100%; padding:6px 10px; border:1px solid #ccc; border-radius:6px; font-size:13px;">
+          <div class="form-group-item">
+            <label class="loc-modal-label">Vĩ độ (Latitude):</label>
+            <input type="number" step="0.000001" id="locationLatInput" value="15.975300">
           </div>
-          <div>
-            <label style="font-size:12px; font-weight:600; color:#555;">Kinh độ (Longitude):</label>
-            <input type="number" step="0.000001" id="locationLngInput" value="108.252400" style="width:100%; padding:6px 10px; border:1px solid #ccc; border-radius:6px; font-size:13px;">
+          <div class="form-group-item">
+            <label class="loc-modal-label">Kinh độ (Longitude):</label>
+            <input type="number" step="0.000001" id="locationLngInput" value="108.252400">
           </div>
         </div>
 
-        <!-- Bản đồ thu nhỏ xem trước (OpenStreetMap iframe preview) -->
-        <div style="border:1px solid #d0d7de; border-radius:8px; overflow:hidden; position:relative; height:180px; background:#e5e3df;">
-          <iframe id="locationPreviewMap" style="width:100%; height:100%; border:none;" src="https://www.openstreetmap.org/export/embed.html?bbox=108.2424%2C15.9653%2C108.2624%2C15.9853&layer=mapnik&marker=15.9753%2C108.2524"></iframe>
+        <!-- Bản đồ thu nhỏ xem trước (Render trực tiếp từ Carto/OpenStreetMap tile) -->
+        <div class="loc-modal-map-box">
+          <img id="locationPreviewMap" alt="Bản đồ vị trí" style="width:100%; height:100%; object-fit:cover; display:block;" src="/api/map_preview/?lat=15.9753&lng=108.2524&z=16&w=440&h=180">
         </div>
       </div>
       <div class="modal-footer" style="padding:12px 20px; display:flex; justify-content:flex-end; gap:8px;">
         <button class="btn-secondary" onclick="closeModal('locationModal')">Hủy</button>
-        <button class="btn-primary" id="btnConfirmSendLocation" style="background:#0068ff;">📍 Gửi vị trí này</button>
+        <button class="btn-primary" id="btnConfirmSendLocation" style="background:#0068ff;">Gửi vị trí này</button>
       </div>
     </div>
   </div>
@@ -912,11 +933,11 @@
           <h4>Thông tin Hệ thống & Đồ án</h4>
           <div class="system-status-box">
             <div>🚀 <strong>Nền tảng:</strong> VKU NetChat Desktop Single Page App (Pure HTML5 + Vanilla JS + CSS3)</div>
-            <div>⚙️ <strong>Backend:</strong> Django 5 + Django Channels 4 + ASGI Daphne</div>
-            <div>🗄️ <strong>Cơ sở dữ liệu:</strong> PostgreSQL / SQLite Database</div>
-            <div>⚡ <strong>Giao thức Mạng:</strong> WebSocket (ws:// 0ms latency) + Dual-Engine HTTP Fallback</div>
-            <div>📞 <strong>Thoại & Video:</strong> WebRTC P2P RTCPeerConnection (Signaling qua WebSocket)</div>
-            <div>🎓 <strong>Đề tài:</strong> Bài tập Giữa kỳ & Cuối kỳ môn Lập trình Mạng (VKU)</div>
+            <div><strong>Backend:</strong> Python TCP Socket Server (:5555) + Django ORM (PostgreSQL)</div>
+            <div><strong>Cơ sở dữ liệu:</strong> PostgreSQL (Django ORM trên Server)</div>
+            <div><strong>Giao thức Mạng:</strong> TCP Socket (:5555) Framing 4-byte + AES-256-GCM E2EE + SHA-256</div>
+            <div><strong>Thoại & Video:</strong> WebRTC P2P & Socket TCP Media Relay + Chia sẻ màn hình</div>
+            <div><strong>Ứng dụng Desktop:</strong> PyWebView (Client) & PyQt6 (Server Dashboard) — Đồ án LTM VKU</div>
           </div>
         </div>
       </div>
@@ -965,7 +986,7 @@
     <div class="call-window-card" id="callWindowCard">
       <div class="call-header-bar">
         <div class="call-user-info">
-          <img id="callPeerAvatar" class="call-header-avatar" src="https://ui-avatars.com/api/?name=User&background=0068ff&color=ffffff" alt="Avatar">
+          <img id="callPeerAvatar" class="call-header-avatar" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'><circle cx='32' cy='32' r='32' fill='%230068ff'/><text x='50%25' y='54%25' font-family='sans-serif' font-size='22' font-weight='700' fill='%23ffffff' dominant-baseline='middle' text-anchor='middle'>U</text></svg>" alt="Avatar">
           <div class="call-header-text">
             <div class="call-title-row">
               <h3 id="callPeerName">Phạm Huỳnh Quân</h3>
@@ -995,7 +1016,7 @@
             <div class="call-radar-circle wave-3"></div>
           </div>
           <div class="call-avatar-wrapper">
-            <img id="callStageAvatar" class="call-stage-avatar" src="https://ui-avatars.com/api/?name=User&background=0068ff&color=ffffff" alt="Avatar">
+            <img id="callStageAvatar" class="call-stage-avatar" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'><circle cx='32' cy='32' r='32' fill='%230068ff'/><text x='50%25' y='54%25' font-family='sans-serif' font-size='22' font-weight='700' fill='%23ffffff' dominant-baseline='middle' text-anchor='middle'>U</text></svg>" alt="Avatar">
             <span class="call-peer-mic-badge" id="callPeerMicBadge" style="display: none;" title="Đối phương đã tắt mic">🔇</span>
           </div>
           <h2 id="callStagePeerName" class="call-stage-name">Đối phương</h2>
@@ -1039,7 +1060,7 @@
     <div class="incoming-call-card">
       <div class="incoming-avatar-box">
         <div class="incoming-ring-animation"></div>
-        <img id="incomingCallerAvatar" src="https://ui-avatars.com/api/?name=User&background=0068ff&color=ffffff" alt="Avatar">
+        <img id="incomingCallerAvatar" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'><circle cx='32' cy='32' r='32' fill='%230068ff'/><text x='50%25' y='54%25' font-family='sans-serif' font-size='22' font-weight='700' fill='%23ffffff' dominant-baseline='middle' text-anchor='middle'>U</text></svg>" alt="Avatar">
       </div>
       <h3 class="incoming-caller-name" id="incomingCallerName">Phạm Huỳnh Quân</h3>
       <p class="incoming-call-sub" id="incomingCallSub">Đang gọi video cho bạn...</p>
@@ -1191,7 +1212,7 @@
         <div class="network-details-box">
           <div class="net-detail-row">
             <span class="net-detail-k">Giao thức Tầng Ứng Dụng:</span>
-            <span class="net-detail-v">WebSocket (RFC 6455) Full-Duplex over TCP/IP (Port 8000 / Daphne ASGI)</span>
+            <span class="net-detail-v">TCP Socket (SOCK_STREAM, Port 5555) • 4-Byte Framing (!I) + Local WS Bridge</span>
           </div>
           <div class="net-detail-row">
             <span class="net-detail-k">Cơ Chế Bắt Tay (Handshake):</span>
@@ -1234,8 +1255,28 @@
         </div>
       </div>
       <div class="modal-footer" style="justify-content: space-between;">
-        <span class="net-server-badge">Server: Daphne ASGI / Redis InMemory Channel Layer</span>
+        <span class="net-server-badge">Server: VKU NetChat TCP Socket (:5555) • 4-Byte Framing</span>
         <button class="btn-primary" onclick="closeModal('networkInspectorModal')">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom In-App Confirm / Prompt Dialog (100% tương thích PyWebView GTK & Dark Mode) -->
+  <div class="modal-overlay" id="appDialogModal" style="z-index: 12000;">
+    <div class="zalo-modal-card app-dialog-card" style="max-width: 410px;">
+      <div class="modal-header">
+        <h3 id="appDialogTitle" style="margin:0; font-size:15.5px;">Xác nhận</h3>
+        <button class="modal-close-btn" id="appDialogCloseBtn">&times;</button>
+      </div>
+      <div class="modal-body" style="padding: 16px 20px;">
+        <p id="appDialogMessage" class="app-dialog-message"></p>
+        <div id="appDialogInputWrap" class="form-group-item" style="display:none; margin-top: 12px;">
+          <input type="text" id="appDialogInput" placeholder="Nhập nội dung...">
+        </div>
+      </div>
+      <div class="modal-footer" style="padding: 12px 20px; display:flex; justify-content:flex-end; gap:8px;">
+        <button type="button" class="btn-secondary" id="appDialogCancelBtn">Hủy</button>
+        <button type="button" class="btn-primary" id="appDialogConfirmBtn">Xác nhận</button>
       </div>
     </div>
   </div>

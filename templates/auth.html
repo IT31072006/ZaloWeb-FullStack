@@ -92,13 +92,72 @@
       text-align: center;
       margin-top: 18px;
       color: #0068ff;
-      text-decoration: none;
-      font-size: 13.5px;
+    .pwd-input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .pwd-input-wrap input {
+      width: 100%;
+      padding: 10px 40px 10px 14px !important;
+      box-sizing: border-box;
+    }
+    .pwd-toggle-btn {
+      position: absolute;
+      right: 10px;
+      background: transparent;
+      border: none;
+      cursor: pointer;
+      color: #64748b;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 4px;
+      border-radius: 6px;
+    }
+    .pwd-toggle-btn:hover {
+      color: #0068ff;
+      background: #f1f5f9;
+    }
+    .tcp-probe-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      margin-bottom: 14px;
+      font-size: 12px;
+      color: #475569;
+    }
+    .tcp-probe-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
       font-weight: 600;
     }
-    .back-home-link:hover {
-      text-decoration: underline;
+    .tcp-probe-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #94a3b8;
+      flex-shrink: 0;
     }
+    .tcp-probe-dot.ok { background: #16a34a; }
+    .tcp-probe-dot.err { background: #ef4444; }
+    .tcp-probe-btn {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      color: #0068ff;
+      border-radius: 6px;
+      padding: 3px 9px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tcp-probe-btn:hover { background: #eff6ff; border-color: #93c5fd; }
   </style>
 </head>
 <body>
@@ -132,6 +191,15 @@
         </div>
       </div>
 
+      <!-- Kiểm tra trạng thái kết nối TCP Server -->
+      <div class="tcp-probe-bar">
+        <span class="tcp-probe-status">
+          <span class="tcp-probe-dot" id="tcpProbeDot"></span>
+          <span id="tcpProbeText">Đang kiểm tra máy chủ TCP...</span>
+        </span>
+        <button type="button" class="tcp-probe-btn" onclick="checkTcpConnectionStatus()">Kiểm tra</button>
+      </div>
+
       <div class="form-group-item" style="margin-bottom: 14px;">
         <label>Tên đăng nhập hoặc Số điện thoại</label>
         <input type="text" id="authUsername" placeholder="Nhập tài khoản" style="padding: 10px 14px;">
@@ -139,7 +207,13 @@
 
       <div class="form-group-item" style="margin-bottom: 14px;">
         <label>Mật khẩu</label>
-        <input type="password" id="authPassword" placeholder="Nhập mật khẩu" style="padding: 10px 14px;">
+        <div class="pwd-input-wrap">
+          <input type="password" id="authPassword" placeholder="Nhập mật khẩu">
+          <button type="button" class="pwd-toggle-btn" id="btnTogglePwd" title="Hiện / Ẩn mật khẩu" onclick="toggleAuthPassword()">
+            <svg id="pwdEyeShow" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            <svg id="pwdEyeHide" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+          </button>
+        </div>
       </div>
 
       <div id="registerExtraFields" style="display:none; flex-direction:column; gap:14px; margin-bottom: 14px;">
@@ -171,13 +245,45 @@
         </div>
       </div>
     </form>
-
-    <a href="/" class="back-home-link">← Quay lại trang chat chính</a>
   </div>
 
   <div class="zalo-toast-container" id="toastContainer"></div>
   <script src="{% static 'js/zalo.js' %}?v=20261124_v1"></script>
   <script>
+    function toggleAuthPassword() {
+      const inp = document.getElementById('authPassword');
+      const eyeShow = document.getElementById('pwdEyeShow');
+      const eyeHide = document.getElementById('pwdEyeHide');
+      if (!inp) return;
+      const showing = inp.type === 'text';
+      inp.type = showing ? 'password' : 'text';
+      if (eyeShow) eyeShow.style.display = showing ? 'block' : 'none';
+      if (eyeHide) eyeHide.style.display = showing ? 'none' : 'block';
+    }
+
+    async function checkTcpConnectionStatus() {
+      const ip = (document.getElementById('authServerIp')?.value || '127.0.0.1').trim();
+      const port = (document.getElementById('authServerPort')?.value || '5555').trim();
+      const dot = document.getElementById('tcpProbeDot');
+      const txt = document.getElementById('tcpProbeText');
+      if (dot) dot.className = 'tcp-probe-dot';
+      if (txt) txt.innerText = `Đang kiểm tra ${ip}:${port}...`;
+      try {
+        const res = await fetch(`/api/check_tcp/?host=${encodeURIComponent(ip)}&port=${encodeURIComponent(port)}`);
+        const d = await res.json();
+        if (d.ok) {
+          if (dot) dot.className = 'tcp-probe-dot ok';
+          if (txt) txt.innerText = `Sẵn sàng: ${d.host}:${d.port} (${d.ms}ms)`;
+        } else {
+          if (dot) dot.className = 'tcp-probe-dot err';
+          if (txt) txt.innerText = `Chưa kết nối được ${d.host}:${d.port}`;
+        }
+      } catch (e) {
+        if (dot) dot.className = 'tcp-probe-dot err';
+        if (txt) txt.innerText = 'Không kiểm tra được cổng TCP';
+      }
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
       // Luôn đặt mặc định IP là 127.0.0.1 và Cổng Port Socket TCP là 5555
       const ipInput = document.getElementById('authServerIp');
@@ -186,12 +292,14 @@
         const cliHost = (window.DEFAULT_SERVER_HOST && window.DEFAULT_SERVER_HOST !== '127.0.0.1') ? window.DEFAULT_SERVER_HOST : '';
         const savedIp = cliHost || localStorage.getItem('vku_server_ip') || localStorage.getItem('zalo_server_ip') || '127.0.0.1';
         ipInput.value = savedIp;
+        ipInput.addEventListener('change', checkTcpConnectionStatus);
       }
       if (portInput) {
         const savedPort = localStorage.getItem('vku_server_port') || localStorage.getItem('zalo_server_port');
-        // Luôn giữ cổng mặc định là 5555 của Server TCP LTM, loại trừ port 48000 của Webview hoặc 8000 cũ
         portInput.value = (savedPort && savedPort !== '48000' && savedPort !== '8000') ? savedPort : (window.DEFAULT_SERVER_PORT || '5555');
+        portInput.addEventListener('change', checkTcpConnectionStatus);
       }
+      checkTcpConnectionStatus();
 
       // Hỗ trợ phím Enter để gửi Form
       ['authUsername', 'authPassword', 'regDisplayName', 'regPhone'].forEach(id => {

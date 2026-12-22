@@ -1,13 +1,15 @@
-# Danh sách các thư viện phụ thuộc cho dự án Zalo Web (LTM)
+# Thư viện phụ thuộc cho dự án VKU NetChat Desktop (Lập Trình Mạng - TCP Socket :5555)
 # Cài đặt: pip install -r requirements.txt
 
-django>=6.0.0
-daphne>=4.2.0
-channels>=4.3.0
-djangorestframework>=3.16.0
-django-cors-headers>=4.7.0
-psycopg>=3.2.0
-pillow>=11.0.0
-requests>=2.32.0
-websockets>=15.0
+# 1. Giao diện Desktop (Server GUI & Client Desktop)
+PyQt6>=6.6.0
 pywebview>=5.0
+websockets>=15.0
+
+# 2. Bảo mật E2EE (AES-256-GCM) & Xử lý ảnh / Chia sẻ màn hình / Mini-Map
+cryptography>=42.0.0
+pillow>=11.0.0
+
+# 3. Cơ sở dữ liệu PostgreSQL (Django ORM trên máy Server)
+django>=5.0.0
+psycopg[binary]>=3.2.0

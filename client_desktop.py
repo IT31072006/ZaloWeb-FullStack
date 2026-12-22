@@ -21,7 +21,9 @@ import html
 import http.server
 import io
 import json
+import math
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -29,11 +31,17 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 # Gỡ biến môi trường SNAP (nếu chạy từ terminal IDE Snap) để WebKit2GTK & XDG Portal hoạt động bình thường
 for _snap_k in [k for k in list(os.environ.keys()) if k.startswith("SNAP")]:
     os.environ.pop(_snap_k, None)
+
+# Tắt DMA-BUF hardware overlay trên Linux WebKit2GTK để canvas.drawImage(localVideo) KHÔNG BAO GIỜ đọc ra khung hình đen
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
 
 from websockets.sync.server import serve as ws_serve
 
@@ -332,6 +340,222 @@ class NativeScreenCapturer:
 SCREEN_CAPTURER = NativeScreenCapturer()
 
 
+class NativeCameraCapturer:
+    """Thu trực tiếp webcam vật lý qua GStreamer v4l2src trên Ubuntu Linux khi WebKit2GTK canvas.drawImage bị đen."""
+    def __init__(self):
+        self.active = False
+        self.latest_frame: str | None = None
+        self.lock = threading.Lock()
+        self.gst_proc: subprocess.Popen | None = None
+
+    def start(self) -> tuple[bool, str]:
+        self.stop()
+        if not (sys.platform.startswith("linux") and shutil.which("gst-launch-1.0")):
+            return False, "Chỉ hỗ trợ thu camera Native qua GStreamer trên Linux."
+        try:
+            cmd = [
+                "gst-launch-1.0", "-q",
+                "v4l2src",
+                "!", "videoconvert",
+                "!", "videoscale",
+                "!", "video/x-raw,format=I420,width=320,height=240",
+                "!", "jpegenc", "quality=60",
+                "!", "fdsink", "fd=1",
+            ]
+            self.active = True
+            self.gst_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            print("[NativeCam] Khởi chạy GStreamer v4l2src dự phòng cho camera...", flush=True)
+            threading.Thread(target=self._read_jpeg_stream, daemon=True).start()
+            return True, "GStreamer v4l2src"
+        except Exception as e:
+            self.active = False
+            return False, f"Lỗi NativeCam: {e}"
+
+    def _read_jpeg_stream(self):
+        buf = bytearray()
+        proc = self.gst_proc
+        if not proc or not proc.stdout:
+            return
+        last_update = 0.0
+        got_first = False
+        while self.active and proc.poll() is None:
+            chunk = proc.stdout.read(32768)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                start = buf.find(b"\xff\xd8")
+                if start == -1:
+                    if len(buf) > 131072:
+                        buf.clear()
+                    break
+                end = buf.find(b"\xff\xd9", start + 2)
+                if end == -1:
+                    if start > 0:
+                        del buf[:start]
+                    break
+                jpg_bytes = bytes(buf[start : end + 2])
+                del buf[: end + 2]
+                if not got_first:
+                    got_first = True
+                    print(f"[NativeCam] Đã thu được khung camera đầu tiên ({len(jpg_bytes)} bytes).", flush=True)
+                now = time.time()
+                if now - last_update >= 0.11:
+                    last_update = now
+                    b64 = base64.b64encode(jpg_bytes).decode("ascii")
+                    with self.lock:
+                        self.latest_frame = f"data:image/jpeg;base64,{b64}"
+
+    def get_frame(self) -> str | None:
+        if not self.active:
+            return None
+        with self.lock:
+            return self.latest_frame
+
+    def stop(self):
+        self.active = False
+        with self.lock:
+            self.latest_frame = None
+        if self.gst_proc:
+            try:
+                self.gst_proc.terminate()
+                self.gst_proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    self.gst_proc.kill()
+                except Exception:
+                    pass
+            self.gst_proc = None
+
+
+CAMERA_CAPTURER = NativeCameraCapturer()
+
+# Bộ nhớ đệm ảnh bản đồ tĩnh mini-map (chống trắng bản đồ trong PyWebView)
+MAP_PREVIEW_CACHE: dict[tuple[float, float, int, int, int], bytes] = {}
+MAP_PREVIEW_LOCK = threading.Lock()
+
+
+def _fetch_map_tile(z: int, x: int, y: int) -> bytes | None:
+    # Ưu tiên Carto Voyager (phong cách sạch, hiện đại giống Google Maps/Zalo), dự phòng OpenStreetMap Mapnik
+    urls = [
+        f"https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
+        f"https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    ]
+    headers = {"User-Agent": "VKU-NetChat-Desktop/1.0 (https://vku.udn.vn)"}
+    for u in urls:
+        try:
+            req = urllib.request.Request(u, headers=headers)
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                if resp.status == 200:
+                    data = resp.read()
+                    if data.startswith(b"\x89PNG"):
+                        return data
+        except Exception:
+            continue
+    return None
+
+
+def render_map_preview_png(lat: float, lng: float, zoom: int = 16, width: int = 360, height: int = 190) -> bytes:
+    """Ghép ảnh bản đồ Carto/OpenStreetMap sắc nét kèm marker GPS khử răng cưa 4x (phong cách Zalo/Messenger)."""
+    lat = max(-85.0, min(85.0, float(lat)))
+    lng = max(-180.0, min(180.0, float(lng)))
+    zoom = max(3, min(18, int(zoom)))
+    cache_key = (round(lat, 5), round(lng, 5), zoom, width, height)
+    with MAP_PREVIEW_LOCK:
+        cached = MAP_PREVIEW_CACHE.get(cache_key)
+    if cached:
+        return cached
+
+    from PIL import Image, ImageDraw
+
+    n = 2 ** zoom
+    fx = (lng + 180.0) / 360.0 * n
+    lat_rad = math.radians(lat)
+    fy = (1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n
+    cx_tile = int(math.floor(fx))
+    cy_tile = int(math.floor(fy))
+    px_in_tile = (fx - cx_tile) * 256.0
+    py_in_tile = (fy - cy_tile) * 256.0
+
+    grid_coords = [(cx_tile + dx, cy_tile + dy, dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
+    canvas = Image.new("RGB", (768, 768), (233, 238, 245))
+    got_any_tile = False
+
+    def _job(item):
+        tx, ty, dx, dy = item
+        if ty < 0 or ty >= n:
+            return (dx, dy, None)
+        tx_wrap = tx % n
+        return (dx, dy, _fetch_map_tile(zoom, tx_wrap, ty))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for dx, dy, raw_png in pool.map(_job, grid_coords):
+            if raw_png:
+                try:
+                    t_im = Image.open(io.BytesIO(raw_png)).convert("RGB")
+                    canvas.paste(t_im, ((dx + 1) * 256, (dy + 1) * 256))
+                    got_any_tile = True
+                except Exception:
+                    pass
+
+    center_x = 256.0 + px_in_tile
+    center_y = 256.0 + py_in_tile
+    left = int(round(center_x - width / 2.0))
+    top = int(round(center_y - height / 2.0))
+    cropped = canvas.crop((left, top, left + width, top + height)).convert("RGBA")
+
+    if not got_any_tile:
+        draw_bg = ImageDraw.Draw(cropped)
+        for gx in range(0, width, 32):
+            draw_bg.line([(gx, 0), (gx, height)], fill=(212, 222, 235, 255), width=1)
+        for gy in range(0, height, 32):
+            draw_bg.line([(0, gy), (width, gy)], fill=(212, 222, 235, 255), width=1)
+
+    # Vẽ marker GPS khử răng cưa 4x (vòng bán kính xanh trong suốt + bóng mềm + ghim đỏ mảnh kiểu Google Maps/Zalo)
+    scale = 4
+    pin_size = 96
+    overlay = Image.new("RGBA", (pin_size * scale, pin_size * scale), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    cx = (pin_size * scale) // 2
+    cy = (pin_size * scale) // 2 + 24  # điểm chạm mặt đất
+
+    # 1. Vòng tỏa xanh định vị GPS mềm mại
+    od.ellipse((cx - 88, cy - 88, cx + 88, cy + 88), fill=(0, 104, 255, 34), outline=(0, 104, 255, 72), width=3)
+    # 2. Bóng đổ mềm ngay chân ghim
+    od.ellipse((cx - 26, cy - 10, cx + 26, cy + 12), fill=(15, 23, 42, 62))
+    # 3. Thân ghim giọt nước (màu đỏ Google Maps #EA4335 với viền trắng sắc nét)
+    head_y = cy - 66
+    r = 36
+    # Viền trắng ngoài
+    od.polygon([(cx, cy + 4), (cx - r + 1, head_y + 14), (cx + r - 1, head_y + 14)], fill=(255, 255, 255, 255))
+    od.ellipse((cx - r - 4, head_y - r - 4, cx + r + 4, head_y + r + 4), fill=(255, 255, 255, 255))
+    # Lõi đỏ mịn
+    od.polygon([(cx, cy - 2), (cx - r + 5, head_y + 12), (cx + r - 5, head_y + 12)], fill=(234, 67, 53, 255))
+    od.ellipse((cx - r, head_y - r, cx + r, head_y + r), fill=(234, 67, 53, 255))
+    # Chấm tròn đậm ở giữa giống Google Maps
+    od.ellipse((cx - 13, head_y - 13, cx + 13, head_y + 13), fill=(179, 20, 18, 255))
+    od.ellipse((cx - 8, head_y - 8, cx + 8, head_y + 8), fill=(255, 255, 255, 255))
+
+    pin_img = overlay.resize((pin_size, pin_size), Image.Resampling.LANCZOS)
+    px = width // 2 - pin_size // 2
+    py = height // 2 - pin_size // 2 - 6
+    cropped.alpha_composite(pin_img, (px, py))
+
+    bio = io.BytesIO()
+    cropped.convert("RGB").save(bio, format="PNG", optimize=True)
+    png_bytes = bio.getvalue()
+    if got_any_tile:
+        with MAP_PREVIEW_LOCK:
+            if len(MAP_PREVIEW_CACHE) > 64:
+                MAP_PREVIEW_CACHE.clear()
+            MAP_PREVIEW_CACHE[cache_key] = png_bytes
+    return png_bytes
+
+
 def is_port_open(host="127.0.0.1", port=5555, timeout=1.0):
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
@@ -369,6 +593,8 @@ class ZaloTCPClient:
         self.messages_cache = {}  # {conv_id: [messages]}
         self.saved_credentials: tuple[str, str] | None = None
         self.should_stop = False
+        self.ui_window = None
+        self.profile_num = "1"
         self.is_reconnecting = False
         self.last_pong_time = time.time()
         self.heartbeat_started = False
@@ -384,6 +610,16 @@ class ZaloTCPClient:
         self.local_ws_clients = set()
         self.ws_lock = threading.Lock()
 
+    def update_window_title(self):
+        """Cập nhật tiêu đề cửa sổ PyWebView theo đúng Server IP:Port thực tế đang kết nối."""
+        if self.ui_window is not None:
+            try:
+                self.ui_window.set_title(
+                    f"VKU NetChat Desktop - TCP Socket :{self.server_port} ({self.server_host}) [Profile {self.profile_num}]"
+                )
+            except Exception:
+                pass
+
     def connect(self) -> bool:
         """Mở kết nối TCP Socket tới Server trên cổng 5555."""
         try:
@@ -395,6 +631,7 @@ class ZaloTCPClient:
             self.tcp_sock = sock
             self.is_connected = True
             self.is_reconnecting = False
+            self.update_window_title()
             print(f"✅ Đã kết nối thành công tới TCP Socket Server ({self.server_host}:{self.server_port})!")
 
             # Luồng nhận gói tin TCP ngầm gắn riêng với socket này (tránh luồng cũ tắt nhầm socket mới)
@@ -531,8 +768,10 @@ class ZaloTCPClient:
     def _auto_reconnect_loop(self):
         """Cơ chế Tự động kết nối lại (Auto-Reconnect) khi rớt mạng hoặc khởi động lại Server."""
         self._broadcast_to_ui({
-            "type": "system_warning",
-            "message": "⚠️ Đã mất kết nối tới máy chủ Socket :5555. Đang tự động kết nối lại..."
+            "type": "tcp_status",
+            "connected": False,
+            "host": self.server_host,
+            "port": self.server_port,
         })
         attempts = 0
         while not self.is_connected and not self.should_stop:
@@ -547,6 +786,7 @@ class ZaloTCPClient:
                 self.tcp_sock = s
                 self.is_connected = True
                 self.is_reconnecting = False
+                self.update_window_title()
                 print(f"✅ [Tầng Mạng] Đã kết nối lại TCP Socket Server thành công!")
 
                 # Khởi động lại luồng nhận gắn đúng socket mới
@@ -561,8 +801,10 @@ class ZaloTCPClient:
                         print(f"✅ [Tầng Mạng] Đã tự động tái xác thực người dùng '{u}' qua TCP Socket!")
 
                 self._broadcast_to_ui({
-                    "type": "system_warning",
-                    "message": "✅ Đã khôi phục kết nối thành công tới máy chủ Socket!"
+                    "type": "tcp_status",
+                    "connected": True,
+                    "host": self.server_host,
+                    "port": self.server_port,
                 })
                 break
             except Exception:
@@ -732,7 +974,7 @@ class ZaloTCPClient:
                         "attachment_name": packet.get("file_name", ""),
                         "attachment_size": packet.get("file_size_str", ""),
                         "formatted_time": packet.get("timestamp", ""),
-                        "created_at": datetime.datetime.now().isoformat(),
+                        "created_at": packet.get("created_at") or datetime.datetime.now().isoformat(),
                         "is_recalled": False,
                         "reactions": [],
                         "latitude": packet.get("latitude"),
@@ -793,7 +1035,10 @@ class ZaloTCPClient:
                     })
 
                 # 8.1 Gói tin sự kiện Lời mời kết bạn thời gian thực
-                elif p_type in ("friend_request_received", "friend_request_accepted"):
+                elif p_type in ("friend_request_received", "friend_request_accepted", "friend_request_cancelled"):
+                    new_conv = packet.get("conversation")
+                    if new_conv and not any(c.get("id") == new_conv.get("id") for c in self.conversations):
+                        self.conversations.insert(0, new_conv)
                     self._broadcast_to_ui(packet)
 
                 # 8.2 Gói tin cập nhật thông tin người dùng / ảnh đại diện từ máy khác
@@ -924,6 +1169,12 @@ class ZaloTCPClient:
         if self.tcp_sock is my_sock:
             self.is_connected = False
             print("[!] Đã ngắt kết nối với TCP Socket Server.")
+            self._broadcast_to_ui({
+                "type": "tcp_status",
+                "connected": False,
+                "host": self.server_host,
+                "port": self.server_port,
+            })
             if not self.should_stop and not self.is_reconnecting and self.current_user:
                 self.is_reconnecting = True
                 threading.Thread(target=self._auto_reconnect_loop, daemon=True).start()
@@ -1036,16 +1287,36 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             parts = [p for p in path.split("/") if p]
             conv_id = int(parts[2]) if (len(parts) >= 3 and parts[2].isdigit()) else None
             q_str = query.get("q", [""])[0].strip().lower()
+            if not q_str or not conv_id:
+                self.send_json([])
+                return
             all_msgs = self.client_bridge.messages_cache.get(conv_id, [])
             if not all_msgs and conv_id:
                 pkt = {"type": protocol.MSG_TYPE_LOAD_HISTORY, "conversation_id": conv_id}
                 ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_HISTORY_ACK, timeout=4.0)
                 all_msgs = ack.get("messages", []) if ack else []
             matched = []
+            seen_ids = set()
             for m in all_msgs:
-                c_txt = (m.get("content") or "").lower()
+                if m.get("is_recalled"):
+                    continue
+                m_id = m.get("id")
+                if m_id is not None and m_id in seen_ids:
+                    continue
+                raw_c = m.get("content") or ""
+                if raw_c.startswith("[ENC:AES-256-GCM]"):
+                    try:
+                        raw_c = protocol.decrypt_payload(raw_c[len("[ENC:AES-256-GCM]"):])
+                        m["content"] = raw_c
+                        m["is_encrypted"] = True
+                    except Exception:
+                        pass
+                c_txt = raw_c.lower()
                 att_txt = (m.get("attachment_name") or "").lower()
-                if q_str in c_txt or q_str in att_txt:
+                loc_txt = (m.get("location_address") or "").lower()
+                if q_str in c_txt or q_str in att_txt or q_str in loc_txt:
+                    if m_id is not None:
+                        seen_ids.add(m_id)
                     matched.append(m)
             self.send_json(matched)
             return
@@ -1145,10 +1416,12 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         # 8.2 API Tìm kiếm người dùng tổng quát
         elif path == "/api/users/search/":
             q_val = query.get("q", [""])[0].strip()
+            scope_val = query.get("scope", [""])[0].strip()
             pkt = {
                 "type": protocol.MSG_TYPE_SEARCH_USER,
                 "query": q_val,
                 "phone": q_val,
+                "scope": scope_val,
             }
             ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_SEARCH_USER_ACK, timeout=5.0)
             if ack and ack.get("users"):
@@ -1167,12 +1440,31 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json(reqs)
             return
 
-        # 9. API Danh bạ bạn bè
+        # 9. API Danh bạ bạn bè + Lời mời kết bạn + Nhóm đã tham gia
         elif path in ("/api/contacts/", "/api/friends/"):
             pkt = {"type": protocol.MSG_TYPE_LOAD_CONTACTS}
             ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_CONTACTS_ACK, timeout=4.0)
             contacts = ack.get("contacts", []) if ack else self.client_bridge.contacts
-            self.send_json(contacts)
+            friend_requests = ack.get("friend_requests", []) if ack else []
+            sent_requests = ack.get("sent_requests", []) if ack else []
+            groups = ack.get("groups", []) if ack else [
+                {
+                    "id": c.get("id"),
+                    "name": c.get("title") or c.get("name") or "Nhóm chat",
+                    "avatar_url": c.get("avatar_url", ""),
+                    "member_count": c.get("member_count", 0),
+                }
+                for c in self.client_bridge.conversations
+                if c.get("is_group")
+            ]
+            if ack:
+                self.client_bridge.contacts = contacts
+            self.send_json({
+                "contacts": contacts,
+                "friend_requests": friend_requests,
+                "sent_requests": sent_requests,
+                "groups": groups,
+            })
             return
 
         # 10. API Mở Cloud của tôi (My Cloud Storage qua Socket TCP)
@@ -1209,6 +1501,44 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/api/screen/frame/":
             frame = SCREEN_CAPTURER.get_frame()
             self.send_json({"active": SCREEN_CAPTURER.active, "frame": frame})
+            return
+
+        # 13. API Lấy khung hình Camera Native dự phòng (GStreamer v4l2src)
+        elif path == "/api/camera/frame/":
+            frame = CAMERA_CAPTURER.get_frame()
+            self.send_json({"active": CAMERA_CAPTURER.active, "frame": frame})
+            return
+
+        # 14. API Xuất ảnh bản đồ mini-map từ OpenStreetMap/Carto (không phụ thuộc iframe ngoài)
+        elif path == "/api/map_preview/":
+            try:
+                lat = float(query.get("lat", ["15.9753"])[0])
+                lng = float(query.get("lng", ["108.2524"])[0])
+                z = int(query.get("z", ["16"])[0])
+                w = min(640, max(200, int(query.get("w", ["340"])[0])))
+                h = min(400, max(120, int(query.get("h", ["180"])[0])))
+                png_bytes = render_map_preview_png(lat, lng, zoom=z, width=w, height=h)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png_bytes)))
+                self.send_header("Cache-Control", "public, max-age=1800")
+                self.end_headers()
+                self.wfile.write(png_bytes)
+            except Exception as ex:
+                self.send_error(500, f"Map preview error: {ex}")
+            return
+
+        # 15. API Kiểm tra kết nối nhanh tới Máy chủ TCP (cho màn hình Đăng nhập)
+        elif path == "/api/check_tcp/":
+            t_host = query.get("host", [DEFAULT_SERVER_HOST])[0].strip() or DEFAULT_SERVER_HOST
+            try:
+                t_port = int(query.get("port", [str(DEFAULT_SERVER_PORT)])[0])
+            except Exception:
+                t_port = DEFAULT_SERVER_PORT
+            t0 = time.time()
+            ok = is_port_open(t_host, t_port, timeout=1.5)
+            ms = int(round((time.time() - t0) * 1000))
+            self.send_json({"ok": ok, "host": t_host, "port": t_port, "ms": ms})
             return
 
         # Fallback file không tìm thấy
@@ -1621,6 +1951,9 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             }
             ack = self.client_bridge.send_and_wait(pkt, protocol.MSG_TYPE_FRIEND_RESP_ACK, timeout=5.0)
             if ack:
+                new_conv = ack.get("conversation")
+                if new_conv and not any(c.get("id") == new_conv.get("id") for c in self.client_bridge.conversations):
+                    self.client_bridge.conversations.insert(0, new_conv)
                 self.send_json(ack)
             else:
                 self.send_json({"status": "error", "message": "Máy chủ TCP không phản hồi"}, status=500)
@@ -1924,6 +2257,39 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"status": "OK"})
             return
 
+        # 23. API Bật / Tắt Camera Native dự phòng (GStreamer v4l2src)
+        elif path == "/api/camera/start/":
+            ok, msg = CAMERA_CAPTURER.start()
+            if ok:
+                self.send_json({"status": "OK", "mode": msg})
+            else:
+                self.send_json({"error": msg}, status=400)
+            return
+
+        elif path == "/api/camera/stop/":
+            CAMERA_CAPTURER.stop()
+            self.send_json({"status": "OK"})
+            return
+
+        # 24. API Yêu cầu thử kết nối lại TCP Server ngay lập tức
+        elif path == "/api/reconnect_tcp/":
+            ok = self.client_bridge.ensure_connected()
+            if ok and self.client_bridge.saved_credentials:
+                u, p = self.client_bridge.saved_credentials
+                self.client_bridge.send_and_wait(
+                    {"type": protocol.MSG_TYPE_LOGIN, "username": u, "password": p},
+                    protocol.MSG_TYPE_LOGIN_ACK,
+                    timeout=4.0,
+                )
+            self.client_bridge._broadcast_to_ui({
+                "type": "tcp_status",
+                "connected": ok,
+                "host": self.client_bridge.server_host,
+                "port": self.client_bridge.server_port,
+            })
+            self.send_json({"ok": ok})
+            return
+
         self.send_json({"status": "OK"})
 
     def parse_form_data(self):
@@ -1991,10 +2357,9 @@ class LocalUIRequestHandler(http.server.SimpleHTTPRequestHandler):
         content = content.replace("\" %}", "")
         content = content.replace("{% csrf_token %}", "<input type='hidden' name='csrfmiddlewaretoken' value='tcp_client_token'>")
 
-        # Chống cache cũ trong PyWebView storage_path: tự động gắn tham số phiên bản động cho zalo.js và zalo.css
+        # Chống cache cũ trong PyWebView storage_path: tự động gắn tham số phiên bản động cho MỌI file .js / .css
         cache_ver = str(int(time.time()))
-        content = content.replace("?v=20261020_v7", f"?v={cache_ver}")
-        content = content.replace("/static/css/zalo.css\"", f"/static/css/zalo.css?v={cache_ver}\"")
+        content = re.sub(r'(/static/[^"\']+\.(?:js|css))(\?v=[^"\']*)?', rf'\1?v={cache_ver}', content)
 
         # Tiêm cổng WebSocket nội bộ & cấu hình máy chủ mặc định vào trang
         s_host = self.client_bridge.server_host if self.client_bridge else DEFAULT_SERVER_HOST
@@ -2111,6 +2476,22 @@ def _attach_gtk_webview_permissions(window):
 
             bv = BrowserView.instances.get(window.uid)
             if bv and getattr(bv, "webview", None):
+                try:
+                    settings = bv.webview.get_settings()
+                    for prop in ("enable-media-stream", "enable-mediasource", "enable-webaudio"):
+                        try:
+                            settings.set_property(prop, True)
+                        except Exception:
+                            pass
+                    try:
+                        import gi
+                        gi.require_version("WebKit2", "4.1")
+                        from gi.repository import WebKit2
+                        settings.set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
                 if not getattr(bv.webview, "_vku_perm_hooked", False):
                     def _on_permission_request(wv, request):
                         try:
@@ -2215,7 +2596,7 @@ def main():
 
             print("[*] Đang mở cửa sổ ứng dụng Desktop độc lập bằng PyWebView...")
             window = webview.create_window(
-                title=f"VKU NetChat Desktop - TCP Socket :5555 ({server_host}) [Profile {profile_num}]",
+                title=f"VKU NetChat Desktop - TCP Socket :{server_port} ({server_host}) [Profile {profile_num}]",
                 url=target_url,
                 width=1260,
                 height=840,
@@ -2225,6 +2606,8 @@ def main():
                 resizable=True,
                 text_select=True,
             )
+            bridge.ui_window = window
+            bridge.profile_num = profile_num
             window.events.before_show += lambda: _attach_gtk_webview_permissions(window)
             webview.start(
                 func=_configure_pywebview_runtime,
@@ -2234,6 +2617,8 @@ def main():
             )
             bridge.should_stop = True
             bridge.is_connected = False
+            SCREEN_CAPTURER.stop()
+            CAMERA_CAPTURER.stop()
             try:
                 if bridge.tcp_sock:
                     bridge.tcp_sock.close()
